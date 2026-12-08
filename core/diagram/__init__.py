@@ -1,0 +1,1 @@
+"""PDF and raster diagram detection, recognition, validation, vectorization, and unified layout."""

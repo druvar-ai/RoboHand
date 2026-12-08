@@ -1,0 +1,1315 @@
+"""Page 8: Handwriting Preview — scrollable document editor, collapsible controls, and compact floating preview."""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.container import ServiceContainer
+from core.diagram.diagram_models import DetectedDiagram
+from core.document.editor_session import (
+    DocumentEditResult,
+    delete_element,
+    detect_page_overlaps,
+    edit_text_block_content,
+    ensure_drawing_document,
+    insert_library_diagram_into_page,
+    move_diagram_between_pages,
+    move_diagram_block,
+    move_table_between_pages,
+    move_table_block,
+    move_text_block,
+    redo_edit,
+    reorder_page_element,
+    resize_diagram_block,
+    resize_table_block,
+    undo_edit,
+    update_table_structure,
+)
+from core.geometry.curves import page_to_svg
+from core.geometry.strokes import PageTrajectories
+from core.handwriting.cursive import HUMANIZATION_PRESETS, HumanizationSettings
+from core.handwriting.quality_report import HandwritingQualityReport
+from core.printer.multipass import build_multipass_plan
+from core.security import atomic_write_text
+from ui.dialogs.confirm_dialog import confirm_destructive_action
+from ui.dialogs.diagram_library_selector_dialog import DiagramLibrarySelectorDialog
+from ui.dialogs.sample_comparison_dialog import SampleComparisonDialog
+from ui.dialogs.table_editor_dialog import TableEditorDialog
+from ui.generation_helper import generate_trajectories_sync
+from ui.pages.base_page import BasePage
+from ui.widgets.collapsible_section import CollapsibleSection
+from ui.widgets.page_thumbnail_panel import CompactPageThumbnailWidget, PageThumbnailNavigator
+from ui.widgets.stroke_preview_widget import StrokePreviewWidget
+from ui.windows.full_page_preview_window import FullPagePreviewWindow
+
+
+class HandwritingPreviewPage(BasePage):
+    page_key = "handwriting_preview"
+    page_title = "Handwriting Preview"
+    page_subtitle = (
+        "Edit document block placement, tune humanization controls, inspect compact page thumbnails, "
+        "or open the synchronized Full-Page Preview"
+    )
+
+    save_project_requested = Signal()
+
+    def __init__(self, container: ServiceContainer, parent=None) -> None:
+        super().__init__(container, parent)
+        self._syncing_controls = False
+        self._initial_baseline_page: PageTrajectories | None = None
+        self._last_baseline_key: tuple[str, int] | None = None
+        self._full_preview_window: FullPagePreviewWindow | None = None
+        self._cur_page_passes: list = []
+
+        self._debounce_timer = QTimer(self)
+        self._debounce_timer.setSingleShot(True)
+        self._debounce_timer.setInterval(180)
+        self._debounce_timer.timeout.connect(self._regenerate_from_controls)
+
+        # --- Top Header Actions ---
+        back_cfg_btn = QPushButton("← Page Config")
+        back_cfg_btn.setProperty("secondary", True)
+        back_cfg_btn.clicked.connect(lambda: self.navigate_requested.emit("page_config"))
+
+        self.btn_header_full_preview = QPushButton("Open Full Preview")
+        self.btn_header_full_preview.setProperty("secondary", True)
+        self.btn_header_full_preview.setToolTip("Open resizable Full-Page Preview & Interactive Editor window")
+        self.btn_header_full_preview.clicked.connect(self.open_full_preview)
+
+        compare_btn = QPushButton("Compare Sample...")
+        compare_btn.setProperty("secondary", True)
+        compare_btn.clicked.connect(self._open_comparison_dialog)
+
+        svg_btn = QPushButton("Export SVG")
+        svg_btn.setProperty("secondary", True)
+        svg_btn.clicked.connect(self._export_svg)
+
+        gcode_btn = QPushButton("G-Code Generator →")
+        gcode_btn.setObjectName("PrimaryButton")
+        gcode_btn.clicked.connect(lambda: self.navigate_requested.emit("gcode_generator"))
+
+        for w in (back_cfg_btn, self.btn_header_full_preview, compare_btn, svg_btn, gcode_btn):
+            self.header_actions.addWidget(w)
+
+        # --- Main Two-Zone Split: Center Scrollable Workspace (Left/Center) + Compact Preview Panel (Right) ---
+        outer_split = QHBoxLayout()
+        outer_split.setSpacing(12)
+
+        # 1. Center Scrollable Workspace (single vertical QScrollArea, no nested scrolls)
+        self.workspace_scroll = QScrollArea()
+        self.workspace_scroll.setWidgetResizable(True)
+        self.workspace_scroll.setMinimumWidth(520)
+        self.workspace_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.workspace_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        self.workspace_content = QWidget()
+        ws_lay = QVBoxLayout(self.workspace_content)
+        ws_lay.setContentsMargins(4, 4, 8, 12)
+        ws_lay.setSpacing(10)
+
+        # Collapsible Section 1: Document Information & Element Inspector
+        self.doc_info_section = CollapsibleSection("Document Information", expanded=True)
+        info_grid = QGridLayout()
+        info_grid.setSpacing(8)
+        self.stats_label = QLabel("No trajectories generated.")
+        self.stats_label.setWordWrap(True)
+        info_grid.addWidget(self.stats_label, 0, 0, 1, 2)
+
+        self.sel_info_lbl = QLabel("Selected element: None (click a text block or diagram on page to drag/resize)")
+        self.sel_info_lbl.setWordWrap(True)
+        info_grid.addWidget(self.sel_info_lbl, 1, 0, 1, 2)
+
+        self.edit_warn_lbl = QLabel("")
+        self.edit_warn_lbl.setWordWrap(True)
+        self.edit_warn_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
+        self.edit_warn_lbl.setVisible(False)
+        info_grid.addWidget(self.edit_warn_lbl, 2, 0, 1, 2)
+
+        edit_btn_row = QHBoxLayout()
+        edit_btn_row.setSpacing(6)
+        self.btn_undo = QPushButton("Undo (Ctrl+Z)")
+        self.btn_undo.setProperty("secondary", True)
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self.undo_document_edit)
+
+        self.btn_redo = QPushButton("Redo (Ctrl+Y)")
+        self.btn_redo.setProperty("secondary", True)
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self.redo_document_edit)
+
+        self.btn_delete_elem = QPushButton("Delete Selected")
+        self.btn_delete_elem.setProperty("danger", True)
+        self.btn_delete_elem.setEnabled(False)
+        self.btn_delete_elem.clicked.connect(lambda: self.delete_selected_element(confirm=True))
+
+        self.btn_move_to_page = QPushButton("Move to Page...")
+        self.btn_move_to_page.setProperty("secondary", True)
+        self.btn_move_to_page.setEnabled(False)
+        self.btn_move_to_page.clicked.connect(self._prompt_move_element_page)
+
+        self.btn_insert_library = QPushButton("Insert from Diagram Library")
+        self.btn_insert_library.setProperty("secondary", True)
+        self.btn_insert_library.clicked.connect(self.open_diagram_library_selector)
+
+        self.btn_edit_elem = QPushButton("Edit Text / Table...")
+        self.btn_edit_elem.setProperty("secondary", True)
+        self.btn_edit_elem.setEnabled(False)
+        self.btn_edit_elem.clicked.connect(self.edit_selected_element)
+
+        self.btn_reorder_up = QPushButton("Move Up")
+        self.btn_reorder_up.setProperty("secondary", True)
+        self.btn_reorder_up.setEnabled(False)
+        self.btn_reorder_up.clicked.connect(lambda: self._reorder_selected(-1))
+
+        self.btn_reorder_down = QPushButton("Move Down")
+        self.btn_reorder_down.setProperty("secondary", True)
+        self.btn_reorder_down.setEnabled(False)
+        self.btn_reorder_down.clicked.connect(lambda: self._reorder_selected(1))
+
+        self.btn_save_layout = QPushButton("Save Layout (Ctrl+S)")
+        self.btn_save_layout.setProperty("secondary", True)
+        self.btn_save_layout.clicked.connect(self.save_project_requested.emit)
+
+        for b in (
+            self.btn_undo,
+            self.btn_redo,
+            self.btn_insert_library,
+            self.btn_edit_elem,
+            self.btn_reorder_up,
+            self.btn_reorder_down,
+            self.btn_delete_elem,
+            self.btn_move_to_page,
+            self.btn_save_layout,
+        ):
+            edit_btn_row.addWidget(b)
+        edit_btn_row.addStretch()
+        info_grid.addLayout(edit_btn_row, 3, 0, 1, 2)
+
+        # Categorized Final Review Element Explorer (Paragraphs, Numbered Lists, Tables, Diagrams, Reserved)
+        cat_hdr = QHBoxLayout()
+        cat_hdr.addWidget(QLabel("Element Category:"))
+        self.category_filter_combo = QComboBox()
+        self.category_filter_combo.addItem("All Elements", "all")
+        self.category_filter_combo.addItem("Paragraphs", "paragraph")
+        self.category_filter_combo.addItem("Numbered Lists", "numbered_list")
+        self.category_filter_combo.addItem("Tables", "table")
+        self.category_filter_combo.addItem("Diagrams", "diagram")
+        self.category_filter_combo.addItem("Reserved Blank Areas", "reserved")
+        self.category_filter_combo.currentIndexChanged.connect(self._refresh_element_list)
+        cat_hdr.addWidget(self.category_filter_combo)
+        cat_hdr.addStretch()
+        info_grid.addLayout(cat_hdr, 4, 0, 1, 2)
+
+        self.element_list = QListWidget()
+        self.element_list.setMaximumHeight(130)
+        self.element_list.currentItemChanged.connect(self._on_element_list_selected)
+        self.element_list.itemDoubleClicked.connect(lambda _it: self.edit_selected_element())
+        info_grid.addWidget(self.element_list, 5, 0, 1, 2)
+
+        self.doc_info_section.body_layout.addLayout(info_grid)
+        ws_lay.addWidget(self.doc_info_section)
+
+        # Central Interactive Document Editor Card
+        editor_card = QFrame()
+        editor_card.setObjectName("CardFrame")
+        editor_lay = QVBoxLayout(editor_card)
+        editor_lay.setContentsMargins(10, 8, 10, 10)
+        editor_lay.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+        self.page_spin = QSpinBox()
+        self.page_spin.setPrefix("Page ")
+        self.page_spin.setMinimum(1)
+        self.page_spin.valueChanged.connect(self._on_page_changed)
+
+        self.pass_view_combo = QComboBox()
+        self.pass_view_combo.addItem("All Passes", None)
+        self.pass_view_combo.currentIndexChanged.connect(self._on_pass_view_changed)
+
+        self.cb_pen_up = QCheckBox("Pen-Up Travel")
+        self.cb_pen_up.toggled.connect(self._on_pen_up_toggled)
+
+        self.cb_snap_guides = QCheckBox("Snap Guides")
+        self.cb_snap_guides.setChecked(True)
+        self.cb_snap_guides.toggled.connect(self._on_snap_toggled)
+
+        z_in = QPushButton("Zoom +")
+        z_in.setProperty("secondary", True)
+        z_in.clicked.connect(lambda: self.preview_widget.zoom_in())
+        z_out = QPushButton("Zoom -")
+        z_out.setProperty("secondary", True)
+        z_out.clicked.connect(lambda: self.preview_widget.zoom_out())
+        z_rst = QPushButton("Fit Page")
+        z_rst.setProperty("secondary", True)
+        z_rst.clicked.connect(lambda: self.preview_widget.reset_view())
+
+        for w in (self.page_spin, self.pass_view_combo, self.cb_pen_up, self.cb_snap_guides):
+            toolbar.addWidget(w)
+        toolbar.addStretch()
+        for w in (z_in, z_out, z_rst):
+            toolbar.addWidget(w)
+        editor_lay.addLayout(toolbar)
+
+        # Quick Size Strip + Overflow Banner
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel("Handwriting Size:"))
+        self.btn_size_down = QPushButton("-5%")
+        self.btn_size_down.setProperty("secondary", True)
+        self.btn_size_down.clicked.connect(lambda: self.nudge_scale(-5))
+
+        self.scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self.scale_slider.setRange(50, 200)
+        self.scale_slider.setSingleStep(5)
+        self.scale_slider.setPageStep(10)
+        self.scale_slider.setValue(100)
+        self.scale_slider.valueChanged.connect(self._on_size_slider_changed)
+        self.scale_slider.sliderReleased.connect(self._on_size_slider_released)
+
+        self.btn_size_up = QPushButton("+5%")
+        self.btn_size_up.setProperty("secondary", True)
+        self.btn_size_up.clicked.connect(lambda: self.nudge_scale(5))
+
+        self.scale_spin = QSpinBox()
+        self.scale_spin.setRange(50, 200)
+        self.scale_spin.setSingleStep(5)
+        self.scale_spin.setSuffix("%")
+        self.scale_spin.setValue(100)
+        self.scale_spin.valueChanged.connect(self._on_size_spin_changed)
+
+        self.btn_size_reset = QPushButton("Reset (100%)")
+        self.btn_size_reset.setProperty("secondary", True)
+        self.btn_size_reset.clicked.connect(lambda: self.apply_handwriting_scale(100))
+
+        self.scale_mm_label = QLabel("5.8 mm cap height")
+        self.scale_mm_label.setObjectName("MutedText")
+
+        for w in (
+            self.btn_size_down,
+            self.scale_slider,
+            self.btn_size_up,
+            self.scale_spin,
+            self.btn_size_reset,
+            self.scale_mm_label,
+        ):
+            scale_row.addWidget(w, 1 if w is self.scale_slider else 0)
+        editor_lay.addLayout(scale_row)
+
+        self.overflow_bar = QWidget()
+        ov_lay = QHBoxLayout(self.overflow_bar)
+        ov_lay.setContentsMargins(0, 2, 0, 2)
+        self.overflow_lbl = QLabel("")
+        self.overflow_lbl.setWordWrap(True)
+        self.overflow_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
+
+        btn_reduce = QPushButton("Reduce Size to Fit")
+        btn_reduce.setProperty("secondary", True)
+        btn_reduce.clicked.connect(self._fix_reduce_size_for_ruled)
+        btn_widen = QPushButton("Increase Rule Spacing (+2 mm)")
+        btn_widen.setProperty("secondary", True)
+        btn_widen.clicked.connect(self._fix_increase_rule_spacing)
+        btn_override = QPushButton("Allow Overflow")
+        btn_override.setProperty("secondary", True)
+        btn_override.clicked.connect(self._fix_allow_ruled_overflow)
+
+        ov_lay.addWidget(self.overflow_lbl, 1)
+        ov_lay.addWidget(btn_reduce)
+        ov_lay.addWidget(btn_widen)
+        ov_lay.addWidget(btn_override)
+        self.overflow_bar.setVisible(False)
+        editor_lay.addWidget(self.overflow_bar)
+
+        self.preview_widget = StrokePreviewWidget()
+        self.preview_widget.setMinimumSize(460, 420)
+        self.preview_widget.set_theme_name(container.config.theme)
+        self.preview_widget.element_selected.connect(self._on_canvas_element_selected)
+        self.preview_widget.text_moved.connect(self._on_canvas_text_moved)
+        self.preview_widget.table_moved.connect(self._on_canvas_table_moved)
+        self.preview_widget.table_resized.connect(self._on_canvas_table_resized)
+        self.preview_widget.diagram_moved.connect(self._on_canvas_diagram_moved)
+        self.preview_widget.diagram_resized.connect(self._on_canvas_diagram_resized)
+        if hasattr(self.preview_widget, "library_diagram_dropped"):
+            self.preview_widget.library_diagram_dropped.connect(self.insert_library_diagram_by_uid)
+        editor_lay.addWidget(self.preview_widget, 1)
+        ws_lay.addWidget(editor_card)
+
+        # Collapsible Section 2: Handwriting Controls (2-column slider grid, NO nested scroll area!)
+        self.controls_section = CollapsibleSection("Handwriting Controls", expanded=True)
+        ctrl_top = QHBoxLayout()
+        ctrl_top.setSpacing(8)
+        ctrl_top.addWidget(QLabel("Preset:"))
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItems(HUMANIZATION_PRESETS + ["Custom"])
+        self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
+        ctrl_top.addWidget(self.preset_combo, 1)
+
+        self.btn_reset_hum = QPushButton("Reset All Settings")
+        self.btn_reset_hum.setProperty("secondary", True)
+        self.btn_reset_hum.clicked.connect(self.reset_humanization_settings)
+
+        self.btn_regen_seed = QPushButton("Regenerate (New Seed)")
+        self.btn_regen_seed.clicked.connect(self.regenerate_new_seed)
+
+        self.btn_save_style = QPushButton("Save Style...")
+        self.btn_save_style.setProperty("secondary", True)
+        self.btn_save_style.clicked.connect(self._save_custom_style)
+
+        self.btn_load_style = QPushButton("Load Style...")
+        self.btn_load_style.setProperty("secondary", True)
+        self.btn_load_style.clicked.connect(self._load_custom_style)
+
+        for b in (self.btn_reset_hum, self.btn_regen_seed, self.btn_save_style, self.btn_load_style):
+            ctrl_top.addWidget(b)
+        self.controls_section.body_layout.addLayout(ctrl_top)
+
+        sliders_grid = QGridLayout()
+        sliders_grid.setHorizontalSpacing(18)
+        sliders_grid.setVerticalSpacing(8)
+
+        self._hum_sliders: dict[str, tuple[QSlider, QLabel, str]] = {}
+        slider_specs = [
+            ("cursive_connection_pct", "Cursive Connection", 0, 100, 60, "%"),
+            ("curve_smoothness_pct", "Curve Smoothness", 0, 100, 60, "%"),
+            ("letter_curvature_pct", "Letter Curvature", 0, 100, 55, "%"),
+            ("natural_variation_pct", "Natural Variation", 0, 100, 35, "%"),
+            ("slant_adjustment_deg", "Slant Adjustment", -20, 20, 0, "°"),
+            ("baseline_variation_pct", "Baseline Variation", 0, 100, 25, "%"),
+            ("letter_spacing_pct", "Letter Spacing", 50, 200, 100, "%"),
+            ("word_spacing_pct", "Word Spacing", 50, 200, 100, "%"),
+            ("loop_style_pct", "Loop Style", 0, 100, 50, "%"),
+            ("entry_exit_length_pct", "Entry & Exit Stroke Length", 0, 200, 100, "%"),
+            ("stroke_thickness_pct", "Stroke Thickness (Preview Only)", 50, 150, 100, "%"),
+            ("handwriting_scale_pct", "Handwriting Size", 50, 200, 100, "%"),
+        ]
+        for idx_s, (field_name, title, lo, hi, default_val, unit) in enumerate(slider_specs):
+            cell = QVBoxLayout()
+            cell.setSpacing(2)
+            hdr = QHBoxLayout()
+            lbl_name = QLabel(title)
+            lbl_val = QLabel(f"{default_val}{unit}")
+            lbl_val.setStyleSheet("font-weight: 600;")
+            hdr.addWidget(lbl_name)
+            hdr.addStretch()
+            hdr.addWidget(lbl_val)
+
+            sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setSingleStep(5 if hi >= 100 else 1)
+            sl.setValue(default_val)
+            sl.valueChanged.connect(lambda val, fn=field_name: self._on_hum_slider_changed(fn, val))
+            sl.sliderReleased.connect(self._on_hum_slider_released)
+
+            cell.addLayout(hdr)
+            cell.addWidget(sl)
+            self._hum_sliders[field_name] = (sl, lbl_val, unit)
+            sliders_grid.addLayout(cell, idx_s // 2, idx_s % 2)
+
+        self.controls_section.body_layout.addLayout(sliders_grid)
+        ws_lay.addWidget(self.controls_section)
+
+        # Collapsible Section 3: Quality Evaluation
+        self.quality_section = CollapsibleSection("Quality Evaluation", expanded=False)
+        self.quality_summary_lbl = QLabel("Generate handwriting to view measured feature consistency and glyph coverage.")
+        self.quality_summary_lbl.setWordWrap(True)
+        self.quality_warn_lbl = QLabel("")
+        self.quality_warn_lbl.setWordWrap(True)
+        self.quality_warn_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
+        self.quality_section.body_layout.addWidget(self.quality_summary_lbl)
+        self.quality_section.body_layout.addWidget(self.quality_warn_lbl)
+        ws_lay.addWidget(self.quality_section)
+
+        ws_lay.addStretch()
+        self.workspace_scroll.setWidget(self.workspace_content)
+        outer_split.addWidget(self.workspace_scroll, 3)
+
+        # 2. Right Floating/Pinned Panel: Compact Page Preview + Page Thumbnail Navigator
+        right_panel = QWidget()
+        right_panel.setMinimumWidth(250)
+        right_panel.setMaximumWidth(310)
+        right_lay = QVBoxLayout(right_panel)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(8)
+
+        self.page_preview_section = CollapsibleSection("Page Preview", expanded=True)
+        self.compact_thumbnail = CompactPageThumbnailWidget()
+        self.compact_thumbnail.set_theme_name(container.config.theme)
+        self.compact_thumbnail.open_full_requested.connect(self.open_full_preview)
+
+        self.btn_open_full_preview = QPushButton("Open Full Preview")
+        self.btn_open_full_preview.clicked.connect(self.open_full_preview)
+        self.btn_open_full_preview.setToolTip("Open separate synchronized Full-Page Preview Window")
+
+        self.page_thumbnails = PageThumbnailNavigator()
+        self.page_thumbnails.set_theme_name(container.config.theme)
+        self.page_thumbnails.page_selected.connect(self._on_thumbnail_page_clicked)
+        self.page_thumbnails.diagram_move_to_page.connect(self.move_diagram_to_page)
+
+        self.page_preview_section.body_layout.addWidget(self.compact_thumbnail)
+        self.page_preview_section.body_layout.addWidget(self.btn_open_full_preview)
+        self.page_preview_section.body_layout.addWidget(self.page_thumbnails, 1)
+        right_lay.addWidget(self.page_preview_section, 1)
+
+        outer_split.addWidget(right_panel, 1)
+        self.root_layout.addLayout(outer_split, 1)
+
+        # Keyboard shortcuts for interactive document editing
+        sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        sc_undo.activated.connect(self.undo_document_edit)
+        sc_redo = QShortcut(QKeySequence("Ctrl+Y"), self)
+        sc_redo.activated.connect(self.redo_document_edit)
+        sc_del = QShortcut(QKeySequence(Qt.Key.Key_Delete), self)
+        sc_del.activated.connect(lambda: self.delete_selected_element(confirm=True))
+
+        # Subscribe to authoritative DocumentEditorBridge
+        bridge = container.editor_bridge
+        bridge.document_changed.connect(self._on_bridge_document_changed)
+        bridge.selection_changed.connect(self._on_bridge_selection_changed)
+        bridge.page_changed.connect(self._on_bridge_page_changed)
+
+    def set_theme_name(self, theme_name: str) -> None:
+        self.preview_widget.set_theme_name(theme_name)
+        self.compact_thumbnail.set_theme_name(theme_name)
+        self.page_thumbnails.set_theme_name(theme_name)
+        if self._full_preview_window is not None:
+            self._full_preview_window.set_theme_name(theme_name)
+
+    def open_full_preview(self) -> FullPagePreviewWindow:
+        """Open (or focus and refresh) the synchronized standalone Full-Page Preview Window."""
+        if self._full_preview_window is None:
+            self._full_preview_window = FullPagePreviewWindow(self.container, self)
+            self._full_preview_window.save_requested.connect(self.save_project_requested.emit)
+        self._full_preview_window.set_theme_name(self.container.config.theme)
+        self._full_preview_window.refresh_from_state()
+        self._full_preview_window.show()
+        self._full_preview_window.raise_()
+        self._full_preview_window.activateWindow()
+        return self._full_preview_window
+
+    def on_activated(self) -> None:
+        st = self.container.active_state
+        pc = st.page_config
+        hum = st.synthesis_config.humanization.model_copy(
+            update={"handwriting_scale_pct": pc.handwriting_scale_pct}
+        )
+        st.synthesis_config.humanization = hum
+        self._sync_all_controls(hum)
+        self.preview_widget.set_stroke_thickness_pct(hum.stroke_thickness_pct)
+        self._refresh_overflow_bar()
+
+        doc = ensure_drawing_document(st)
+        traj = st.trajectories
+        if traj is None or not traj.pages or doc is None or not doc.pages:
+            self.preview_widget.set_drawing_page(None, None)
+            self.compact_thumbnail.set_page_data(
+                drawing_page=None,
+                page_traj=None,
+                page_index=0,
+                page_count=1,
+            )
+            self.page_thumbnails.refresh(drawing_doc=None, trajectories=None, selected_page_index=0)
+            self.stats_label.setText(
+                "No trajectories generated yet. Confirm Page Configuration before generating handwriting."
+            )
+            self.quality_summary_lbl.setText("No generation data yet.")
+            self.quality_warn_lbl.setText("")
+            self.page_spin.setMaximum(1)
+            self._refresh_inspector_controls()
+            return
+
+        baseline_key = (st.document_text, st.active_profile_id or -1)
+        if self._initial_baseline_page is None or self._last_baseline_key != baseline_key:
+            self._initial_baseline_page = traj.pages[0].model_copy(deep=True)
+            self._last_baseline_key = baseline_key
+
+        current_page_idx = min(max(0, st.selected_page_index), len(traj.pages) - 1)
+        st.selected_page_index = current_page_idx
+        self.page_spin.blockSignals(True)
+        self.page_spin.setMaximum(len(traj.pages))
+        self.page_spin.setValue(current_page_idx + 1)
+        self.page_spin.blockSignals(False)
+        self._show_page(current_page_idx)
+        self._refresh_quality_summary()
+        self.container.editor_bridge.notify_document_changed()
+
+    def _sync_all_controls(self, hum: HumanizationSettings) -> None:
+        self._syncing_controls = True
+        try:
+            self.preset_combo.setCurrentText(hum.active_preset)
+            self.scale_slider.setValue(hum.handwriting_scale_pct)
+            self.scale_spin.setValue(hum.handwriting_scale_pct)
+            cap = self.container.active_state.page_config.scaled_writing_size_mm()
+            self.scale_mm_label.setText(f"{cap:.1f} mm cap height")
+            for field_name, (sl, lbl, unit) in self._hum_sliders.items():
+                val = int(round(getattr(hum, field_name)))
+                sl.setValue(val)
+                lbl.setText(f"{val}{unit}")
+        finally:
+            self._syncing_controls = False
+
+    def _on_preset_changed(self, preset_name: str) -> None:
+        if self._syncing_controls or preset_name not in HUMANIZATION_PRESETS:
+            return
+        st = self.container.active_state
+        new_hum = st.synthesis_config.humanization.apply_preset(preset_name)  # type: ignore[arg-type]
+        self.apply_humanization_settings(new_hum)
+
+    def _on_hum_slider_changed(self, field_name: str, value: int) -> None:
+        if self._syncing_controls:
+            return
+        sl, lbl, unit = self._hum_sliders[field_name]
+        lbl.setText(f"{value}{unit}")
+        st = self.container.active_state
+        hum = st.synthesis_config.humanization.model_copy()
+
+        setattr(hum, field_name, float(value) if field_name == "slant_adjustment_deg" else int(value))
+        if field_name == "handwriting_scale_pct":
+            snapped = max(50, min(200, int(round(value / 5.0) * 5)))
+            hum.handwriting_scale_pct = snapped
+            self._syncing_controls = True
+            try:
+                self.scale_slider.setValue(snapped)
+                self.scale_spin.setValue(snapped)
+                pc = st.page_config.model_copy(update={"handwriting_scale_pct": snapped})
+                st.page_config = pc
+                self.scale_mm_label.setText(f"{pc.scaled_writing_size_mm():.1f} mm cap height")
+            finally:
+                self._syncing_controls = False
+
+        if field_name != "stroke_thickness_pct":
+            hum.active_preset = "Custom"
+            self._syncing_controls = True
+            try:
+                self.preset_combo.setCurrentText("Custom")
+            finally:
+                self._syncing_controls = False
+
+        st.synthesis_config.humanization = hum
+        st.synthesis_config.natural_variation = hum.natural_variation_pct / 100.0
+        st.dirty = True
+
+        if field_name == "stroke_thickness_pct":
+            self.preview_widget.set_stroke_thickness_pct(value)
+            if self._full_preview_window is not None:
+                self._full_preview_window.canvas.set_stroke_thickness_pct(value)
+            return
+
+        if sl.isSliderDown():
+            self._debounce_timer.start()
+        else:
+            self._debounce_timer.stop()
+            self._regenerate_from_controls()
+
+    def _on_hum_slider_released(self) -> None:
+        if self._debounce_timer.isActive():
+            self._debounce_timer.stop()
+            self._regenerate_from_controls()
+
+    def apply_humanization_settings(self, hum: HumanizationSettings) -> None:
+        st = self.container.active_state
+        st.synthesis_config.humanization = hum
+        st.synthesis_config.natural_variation = hum.natural_variation_pct / 100.0
+        pc = st.page_config.model_copy(update={"handwriting_scale_pct": hum.handwriting_scale_pct})
+        st.page_config = pc
+        st.dirty = True
+        self.preview_widget.set_stroke_thickness_pct(hum.stroke_thickness_pct)
+        self._sync_all_controls(hum)
+        self._refresh_overflow_bar()
+        self._regenerate_from_controls()
+
+    def reset_humanization_settings(self) -> None:
+        self.apply_humanization_settings(HumanizationSettings.defaults())
+
+    def regenerate_new_seed(self) -> None:
+        st = self.container.active_state
+        st.synthesis_config.seed = random.randint(1, 99999999)
+        st.dirty = True
+        self._regenerate_from_controls()
+
+    def _regenerate_from_controls(self) -> None:
+        st = self.container.active_state
+        if not st.document_text.strip() and not st.detected_diagrams:
+            return
+        if not st.page_config.is_confirmed and st.trajectories is None:
+            return
+
+        drawing_doc, trajectories = generate_trajectories_sync(self.container)
+        st.drawing_document = drawing_doc
+        st.trajectories = trajectories
+        st.selected_element_kind = ""
+        st.selected_element_id = ""
+        current_page = min(max(0, st.selected_page_index), max(0, len(trajectories.pages) - 1))
+        st.selected_page_index = current_page
+
+        self.page_spin.blockSignals(True)
+        self.page_spin.setMaximum(max(1, len(trajectories.pages)))
+        self.page_spin.setValue(current_page + 1)
+        self.page_spin.blockSignals(False)
+
+        self._show_page(current_page, reset_zoom=False)
+        self._refresh_quality_summary()
+        self.container.editor_bridge.notify_document_changed()
+        self.state_changed.emit()
+        self.status_message.emit(
+            f"Updated handwriting ({trajectories.total_pages} page(s), "
+            f"{trajectories.total_writing_length_mm():.1f} mm writing path, seed={trajectories.seed})."
+        )
+
+    # --- Quick Size Strip Handlers ---
+    def nudge_scale(self, delta: int) -> None:
+        snapped = round((self.scale_spin.value() + delta) / 5.0) * 5
+        self.apply_handwriting_scale(max(50, min(200, int(snapped))))
+
+    def _on_size_slider_changed(self, value: int) -> None:
+        if self._syncing_controls:
+            return
+        snapped = max(50, min(200, int(round(value / 5.0) * 5)))
+        self._on_hum_slider_changed("handwriting_scale_pct", snapped)
+
+    def _on_size_slider_released(self) -> None:
+        self._on_hum_slider_released()
+
+    def _on_size_spin_changed(self, value: int) -> None:
+        if self._syncing_controls:
+            return
+        snapped = max(50, min(200, int(round(value / 5.0) * 5)))
+        self.apply_handwriting_scale(snapped)
+
+    def apply_handwriting_scale(self, pct: int) -> None:
+        clamped = max(50, min(200, int(round(pct / 5.0) * 5)))
+        hum = self.container.active_state.synthesis_config.humanization.model_copy(
+            update={"handwriting_scale_pct": clamped}
+        )
+        self.apply_humanization_settings(hum)
+
+    def _refresh_overflow_bar(self) -> None:
+        overflows, msg = self.container.active_state.page_config.check_ruled_overflow()
+        self.overflow_bar.setVisible(overflows)
+        self.overflow_lbl.setText(msg)
+
+    def _fix_reduce_size_for_ruled(self) -> None:
+        pc = self.container.active_state.page_config
+        max_h = pc.max_safe_writing_size_for_ruled()
+        fit_pct = max(50, min(200, int((max_h / max(0.5, pc.base_writing_size_mm)) * 100 // 5 * 5)))
+        self.apply_handwriting_scale(fit_pct)
+
+    def _fix_increase_rule_spacing(self) -> None:
+        pc = self.container.active_state.page_config.model_copy()
+        pc.rule_spacing_mm = min(40.0, pc.rule_spacing_mm + 2.0)
+        self.container.active_state.page_config = pc
+        self.apply_handwriting_scale(pc.handwriting_scale_pct)
+
+    def _fix_allow_ruled_overflow(self) -> None:
+        pc = self.container.active_state.page_config.model_copy()
+        pc.allow_ruled_overflow = True
+        self.container.active_state.page_config = pc
+        self.apply_handwriting_scale(pc.handwriting_scale_pct)
+
+    # --- Interactive Authoritative Editing & Cross-Window Synchronization ---
+    def _on_pen_up_toggled(self, val: bool) -> None:
+        self.preview_widget.set_show_pen_up(val)
+        if self._full_preview_window is not None:
+            self._full_preview_window.cb_pen_up.setChecked(val)
+
+    def _on_snap_toggled(self, val: bool) -> None:
+        self.preview_widget.set_snap_enabled(val)
+        if self._full_preview_window is not None:
+            self._full_preview_window.cb_snap.setChecked(val)
+
+    def _on_canvas_element_selected(self, kind: str, element_id: str) -> None:
+        st = self.container.active_state
+        st.selected_element_kind = kind
+        st.selected_element_id = element_id
+        self.container.editor_bridge.notify_selection_changed(st.selected_page_index, kind, element_id)
+        self._refresh_inspector_controls()
+
+    def _on_canvas_text_moved(self, block_id: str, dx_mm: float, dy_mm: float) -> None:
+        st = self.container.active_state
+        res = move_text_block(st, st.selected_page_index, block_id, dx_mm, dy_mm, machine=st.active_machine)
+        self._apply_edit_result(res)
+
+    def _on_canvas_table_moved(self, table_id: str, dx_mm: float, dy_mm: float) -> None:
+        st = self.container.active_state
+        res = move_table_block(st, st.selected_page_index, table_id, dx_mm, dy_mm, machine=st.active_machine)
+        self._apply_edit_result(res)
+
+    def _on_canvas_table_resized(self, table_id: str, new_w_mm: float) -> None:
+        st = self.container.active_state
+        res = resize_table_block(
+            st,
+            st.selected_page_index,
+            table_id,
+            new_w_mm,
+            synthesizer=self.container.synthesizer,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
+    def _on_canvas_diagram_moved(self, diagram_id: str, dx_mm: float, dy_mm: float) -> None:
+        st = self.container.active_state
+        res = move_diagram_block(st, st.selected_page_index, diagram_id, dx_mm, dy_mm, machine=st.active_machine)
+        self._apply_edit_result(res)
+
+    def _on_canvas_diagram_resized(self, diagram_id: str, new_w_mm: float) -> None:
+        st = self.container.active_state
+        res = resize_diagram_block(st, st.selected_page_index, diagram_id, new_w_mm, machine=st.active_machine)
+        self._apply_edit_result(res)
+
+    def move_diagram_to_page(self, src_page_idx: int, dest_page_idx: int, diagram_id: str) -> DocumentEditResult:
+        st = self.container.active_state
+        res = move_diagram_between_pages(
+            st,
+            src_page_idx,
+            dest_page_idx,
+            diagram_id,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+        return res
+
+    def _prompt_move_element_page(self) -> None:
+        st = self.container.active_state
+        doc = st.drawing_document
+        if doc is None or st.selected_element_kind not in {"diagram", "table"} or not st.selected_element_id:
+            return
+        if len(doc.pages) < 2:
+            QMessageBox.information(self, "Single Page", "Document currently has only 1 page.")
+            return
+        choices = [f"Page {i + 1}" for i in range(len(doc.pages)) if i != st.selected_page_index]
+        choice, ok = QInputDialog.getItem(
+            self,
+            f"Move {st.selected_element_kind.title()} to Page",
+            f"Move '{st.selected_element_id}' to:",
+            choices,
+            0,
+            False,
+        )
+        if not ok or not choice:
+            return
+        dest_idx = int(choice.replace("Page ", "").strip()) - 1
+        if st.selected_element_kind == "table":
+            res = move_table_between_pages(st, st.selected_page_index, dest_idx, st.selected_element_id, machine=st.active_machine)
+            self._apply_edit_result(res)
+        else:
+            self.move_diagram_to_page(st.selected_page_index, dest_idx, st.selected_element_id)
+
+    def open_diagram_library_selector(self) -> None:
+        dlg = DiagramLibrarySelectorDialog(self.container, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        sel = dlg.selected_diagram()
+        if sel is None:
+            return
+        uid, diag = sel
+        st = self.container.active_state
+        res = insert_library_diagram_into_page(
+            st,
+            st.selected_page_index,
+            diag,
+            library_asset_id=uid,
+            vectorizer=self.container.layout_engine.vectorizer,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
+    def insert_library_diagram_by_uid(self, diagram_uid: str) -> None:
+        rec = self.container.repo.get_library_diagram(diagram_uid)
+        if rec is None:
+            return
+        diag = DetectedDiagram.model_validate_json(rec.diagram_json)
+        st = self.container.active_state
+        res = insert_library_diagram_into_page(
+            st,
+            st.selected_page_index,
+            diag,
+            library_asset_id=rec.diagram_uid,
+            vectorizer=self.container.layout_engine.vectorizer,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
+    def edit_selected_element(self) -> None:
+        st = self.container.active_state
+        doc = st.drawing_document
+        if doc is None or not (0 <= st.selected_page_index < len(doc.pages)):
+            return
+        dpage = doc.pages[st.selected_page_index]
+        kind, eid = st.selected_element_kind, st.selected_element_id
+        if kind == "table" and eid:
+            tbl = next((t for t in dpage.table_blocks if t.table_id == eid), None)
+            if tbl is None:
+                return
+            dlg = TableEditorDialog(tbl, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                updated = dlg.build_updated_table()
+                res = update_table_structure(
+                    st,
+                    st.selected_page_index,
+                    updated,
+                    synthesizer=self.container.synthesizer,
+                    machine=st.active_machine,
+                )
+                self._apply_edit_result(res)
+        elif kind == "text" and eid:
+            tb = next((t for t in dpage.text_blocks if t.id == eid), None)
+            if tb is None:
+                return
+            new_txt, ok = QInputDialog.getMultiLineText(self, "Edit Text Block", "Update block text:", tb.text)
+            if ok and new_txt.strip() and new_txt.strip() != tb.text.strip():
+                res = edit_text_block_content(
+                    st,
+                    st.selected_page_index,
+                    eid,
+                    new_txt,
+                    synthesizer=self.container.synthesizer,
+                    machine=st.active_machine,
+                )
+                self._apply_edit_result(res)
+        elif kind == "diagram" and eid:
+            st.selected_diagram_id = eid
+            self.navigate_requested.emit("diagram_editor")
+
+    def _reorder_selected(self, delta: int) -> None:
+        st = self.container.active_state
+        if not (st.selected_element_kind and st.selected_element_id):
+            return
+        res = reorder_page_element(
+            st,
+            st.selected_page_index,
+            st.selected_element_kind,
+            st.selected_element_id,
+            delta,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
+    def _on_element_list_selected(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        data = current.data(Qt.ItemDataRole.UserRole)
+        if not data or not isinstance(data, tuple):
+            return
+        kind, eid = data
+        st = self.container.active_state
+        if st.selected_element_kind == kind and st.selected_element_id == eid:
+            return
+        st.selected_element_kind = kind
+        st.selected_element_id = eid
+        self.preview_widget.set_selection(kind, eid)
+        self.container.editor_bridge.notify_selection_changed(st.selected_page_index, kind, eid)
+        self._refresh_inspector_controls()
+
+    def undo_document_edit(self) -> DocumentEditResult:
+        res = undo_edit(self.container.active_state)
+        self._apply_edit_result(res)
+        return res
+
+    def redo_document_edit(self) -> DocumentEditResult:
+        res = redo_edit(self.container.active_state)
+        self._apply_edit_result(res)
+        return res
+
+    def delete_selected_element(self, *, confirm: bool = True) -> DocumentEditResult:
+        st = self.container.active_state
+        if not (st.selected_element_kind and st.selected_element_id):
+            return DocumentEditResult(ok=False, message="No element selected.")
+        if confirm and not confirm_destructive_action(
+            self,
+            "Delete Element",
+            f"Delete selected {st.selected_element_kind} element '{st.selected_element_id}' from Page {st.selected_page_index + 1}?",
+        ):
+            return DocumentEditResult(ok=False, message="Deletion cancelled.")
+        res = delete_element(
+            st,
+            st.selected_page_index,
+            st.selected_element_kind,
+            st.selected_element_id,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+        return res
+
+    def _apply_edit_result(self, res: DocumentEditResult) -> None:
+        if not res.ok:
+            if res.message:
+                self.status_message.emit(res.message)
+                QMessageBox.warning(self, "Cannot Apply Document Edit", res.message)
+            self.container.editor_bridge.notify_edit_result(res)
+            return
+
+        self.container.editor_bridge.notify_edit_result(res)
+        self.state_changed.emit()
+        if res.message:
+            self.status_message.emit(res.message)
+
+    def _on_bridge_document_changed(self) -> None:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        traj = st.trajectories
+        if doc is None or traj is None or not doc.pages:
+            self._refresh_inspector_controls()
+            return
+        idx = min(max(0, st.selected_page_index), len(doc.pages) - 1)
+        st.selected_page_index = idx
+        self.page_spin.blockSignals(True)
+        self.page_spin.setMaximum(len(doc.pages))
+        self.page_spin.setValue(idx + 1)
+        self.page_spin.blockSignals(False)
+        self._show_page(idx, reset_zoom=False)
+
+    def _on_bridge_selection_changed(self, page_idx: int, kind: str, eid: str) -> None:
+        self.preview_widget.set_selection(kind, eid)
+        self._refresh_compact_thumbnail()
+        self._refresh_inspector_controls()
+
+    def _on_bridge_page_changed(self, idx: int) -> None:
+        traj = self.container.active_state.trajectories
+        if traj is None or not (0 <= idx < len(traj.pages)):
+            return
+        self.page_spin.blockSignals(True)
+        self.page_spin.setValue(idx + 1)
+        self.page_spin.blockSignals(False)
+        self._show_page(idx, reset_zoom=True)
+
+    def _on_thumbnail_page_clicked(self, idx: int) -> None:
+        st = self.container.active_state
+        st.selected_page_index = idx
+        st.selected_element_kind = ""
+        st.selected_element_id = ""
+        self.container.editor_bridge.notify_page_changed(idx)
+
+    def _refresh_inspector_controls(self) -> None:
+        st = self.container.active_state
+        doc = st.drawing_document
+        self.btn_undo.setEnabled(bool(st.editor_undo_stack))
+        self.btn_redo.setEnabled(bool(st.editor_redo_stack))
+        has_sel = bool(st.selected_element_kind and st.selected_element_id)
+        self.btn_delete_elem.setEnabled(has_sel)
+        self.btn_edit_elem.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
+        self.btn_reorder_up.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
+        self.btn_reorder_down.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
+        self.btn_move_to_page.setEnabled(
+            st.selected_element_kind in {"diagram", "table"}
+            and bool(st.selected_element_id)
+            and doc is not None
+            and len(doc.pages) > 1
+        )
+        self._refresh_element_list()
+
+        warn_parts: list[str] = []
+        if st.gcode_outdated and st.generated_gcode is not None:
+            warn_parts.append("G-code is outdated after layout edit — regenerate before exporting.")
+
+        if doc is None or not (0 <= st.selected_page_index < len(doc.pages)):
+            self.sel_info_lbl.setText("Selected element: None")
+            self.edit_warn_lbl.setVisible(bool(warn_parts))
+            self.edit_warn_lbl.setText(" ".join(warn_parts))
+            return
+
+        dpage = doc.pages[st.selected_page_index]
+        warn_parts.extend(detect_page_overlaps(dpage))
+        self.edit_warn_lbl.setVisible(bool(warn_parts))
+        self.edit_warn_lbl.setText(" | ".join(warn_parts))
+
+        kind, eid = st.selected_element_kind, st.selected_element_id
+        if kind == "text" and eid:
+            tb = next((t for t in dpage.text_blocks if t.id == eid), None)
+            if tb is not None:
+                self.sel_info_lbl.setText(
+                    f"Page {dpage.page_index + 1} | Text Block '{tb.id}' | "
+                    f"Pos: ({tb.bbox_mm.x0:.1f}, {tb.bbox_mm.y0:.1f}) mm | "
+                    f"Size: {tb.bbox_mm.width:.1f} × {tb.bbox_mm.height:.1f} mm"
+                )
+                return
+        elif kind == "table" and eid:
+            tbl = next((t for t in getattr(dpage, "table_blocks", []) if t.table_id == eid), None)
+            if tbl is not None:
+                self.sel_info_lbl.setText(
+                    f"Page {dpage.page_index + 1} | Table '{tbl.table_id}' ({tbl.rows_count}×{tbl.cols_count}) | "
+                    f"Pos: ({tbl.bbox_mm.x0:.1f}, {tbl.bbox_mm.y0:.1f}) mm | "
+                    f"Size: {tbl.bbox_mm.width:.1f} × {tbl.bbox_mm.height:.1f} mm"
+                )
+                return
+        elif kind == "diagram" and eid:
+            db = next((d for d in dpage.diagram_blocks if d.diagram_id == eid), None)
+            if db is not None:
+                self.sel_info_lbl.setText(
+                    f"Page {dpage.page_index + 1} | Diagram '{db.diagram_id}' | "
+                    f"Pos: ({db.bbox_mm.x0:.1f}, {db.bbox_mm.y0:.1f}) mm | "
+                    f"Size: {db.bbox_mm.width:.1f} × {db.bbox_mm.height:.1f} mm"
+                )
+                return
+        elif kind == "reserved" and eid:
+            rr = next((r for r in dpage.reserved_regions if r.diagram_id == eid), None)
+            if rr is not None:
+                self.sel_info_lbl.setText(
+                    f"Page {dpage.page_index + 1} | Reserved Region '{rr.diagram_id}' | "
+                    f"Pos: ({rr.bbox_mm.x0:.1f}, {rr.bbox_mm.y0:.1f}) mm | "
+                    f"Size: {rr.bbox_mm.width:.1f} × {rr.bbox_mm.height:.1f} mm"
+                )
+                return
+
+        self.sel_info_lbl.setText(
+            f"Page {dpage.page_index + 1} of {len(doc.pages)} | "
+            f"Text blocks: {len(dpage.text_blocks)} | Tables: {len(getattr(dpage, 'table_blocks', []))} | "
+            f"Diagrams: {len(dpage.diagram_blocks)} — click an element to edit"
+        )
+
+    def _refresh_element_list(self) -> None:
+        st = self.container.active_state
+        doc = st.drawing_document
+        self.element_list.blockSignals(True)
+        self.element_list.clear()
+        cat = str(self.category_filter_combo.currentData() or "all")
+        if doc is not None and 0 <= st.selected_page_index < len(doc.pages):
+            dpage = doc.pages[st.selected_page_index]
+            for tb in dpage.text_blocks:
+                bkind = getattr(tb, "block_kind", "paragraph")
+                if cat in {"all", bkind} or (cat == "paragraph" and bkind == "heading"):
+                    tag = "Numbered List" if bkind == "numbered_list" else ("Heading" if bkind == "heading" else "Paragraph")
+                    item = QListWidgetItem(f"[{tag}] {tb.text[:65].replace(chr(10), ' ')}")
+                    item.setData(Qt.ItemDataRole.UserRole, ("text", tb.id))
+                    self.element_list.addItem(item)
+                    if st.selected_element_kind == "text" and st.selected_element_id == tb.id:
+                        self.element_list.setCurrentItem(item)
+            for tbl in getattr(dpage, "table_blocks", []):
+                if cat in {"all", "table"}:
+                    item = QListWidgetItem(
+                        f"[Table {tbl.rows_count}×{tbl.cols_count}] {tbl.title or tbl.table_id}"
+                    )
+                    item.setData(Qt.ItemDataRole.UserRole, ("table", tbl.table_id))
+                    self.element_list.addItem(item)
+                    if st.selected_element_kind == "table" and st.selected_element_id == tbl.table_id:
+                        self.element_list.setCurrentItem(item)
+            for db in dpage.diagram_blocks:
+                if cat in {"all", "diagram"}:
+                    lib_tag = f" (Library: {db.library_asset_id})" if getattr(db, "library_asset_id", None) else ""
+                    item = QListWidgetItem(f"[Diagram: {db.diagram_type}] {db.diagram_id}{lib_tag}")
+                    item.setData(Qt.ItemDataRole.UserRole, ("diagram", db.diagram_id))
+                    self.element_list.addItem(item)
+                    if st.selected_element_kind == "diagram" and st.selected_element_id == db.diagram_id:
+                        self.element_list.setCurrentItem(item)
+            for rr in dpage.reserved_regions:
+                if cat in {"all", "reserved"}:
+                    item = QListWidgetItem(f"[Reserved Blank Area] {rr.diagram_id}")
+                    item.setData(Qt.ItemDataRole.UserRole, ("reserved", rr.diagram_id))
+                    self.element_list.addItem(item)
+                    if st.selected_element_kind == "reserved" and st.selected_element_id == rr.diagram_id:
+                        self.element_list.setCurrentItem(item)
+        self.element_list.blockSignals(False)
+
+    def _refresh_compact_thumbnail(self) -> None:
+        st = self.container.active_state
+        doc = st.drawing_document
+        traj = st.trajectories
+        if doc is None or traj is None or not doc.pages:
+            return
+        idx = min(max(0, st.selected_page_index), len(doc.pages) - 1)
+        dpage = doc.pages[idx]
+        tpage = traj.pages[idx] if idx < len(traj.pages) else None
+        self.compact_thumbnail.set_page_data(
+            drawing_page=dpage,
+            page_traj=tpage,
+            page_index=idx,
+            page_count=len(doc.pages),
+            selected_kind=st.selected_element_kind,
+            selected_id=st.selected_element_id,
+        )
+        self.page_preview_section.set_summary(f"Page {idx + 1}/{len(doc.pages)}")
+
+    # --- Save / Load Style & Side-by-Side Comparison ---
+    def _save_custom_style(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Custom Handwriting Style",
+            "Enter a name for this humanization style preset:",
+        )
+        if not ok or not name.strip():
+            return
+        hum = self.container.active_state.synthesis_config.humanization
+        self.container.repo.save_custom_style(name.strip(), hum.model_dump(mode="json"))
+        self.status_message.emit(f"Saved custom style '{name.strip()}'.")
+
+    def _load_custom_style(self) -> None:
+        styles = self.container.repo.list_custom_styles()
+        if not styles:
+            QMessageBox.information(self, "No Saved Styles", "No custom handwriting styles saved yet.")
+            return
+        names = [s.name for s in styles]
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Load Saved Handwriting Style",
+            "Select a saved style preset:",
+            names,
+            0,
+            False,
+        )
+        if not ok or not choice:
+            return
+        rec = self.container.repo.get_custom_style(choice)
+        if rec is None:
+            return
+        loaded = HumanizationSettings.model_validate(json.loads(rec.humanization_json))
+        loaded.active_preset = "Custom"
+        self.apply_humanization_settings(loaded)
+
+    def _open_comparison_dialog(self) -> None:
+        st = self.container.active_state
+        traj = st.trajectories
+        idx = max(0, self.page_spin.value() - 1)
+        adj_page = traj.pages[idx] if (traj and idx < len(traj.pages)) else None
+        qr = None
+        if traj and traj.quality_report:
+            try:
+                qr = HandwritingQualityReport.model_validate(traj.quality_report)
+            except Exception:
+                qr = None
+        dlg = SampleComparisonDialog(
+            profile=st.active_profile,
+            original_page=self._initial_baseline_page,
+            adjusted_page=adj_page,
+            quality_report=qr,
+            stroke_thickness_pct=st.synthesis_config.humanization.stroke_thickness_pct,
+            theme_name=self.container.config.theme,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _refresh_quality_summary(self) -> None:
+        traj = self.container.active_state.trajectories
+        if traj is None or not traj.quality_report:
+            self.quality_summary_lbl.setText("No quality metrics recorded.")
+            self.quality_warn_lbl.setText("")
+            return
+        try:
+            qr = HandwritingQualityReport.model_validate(traj.quality_report)
+        except Exception:
+            return
+        self.quality_summary_lbl.setText(
+            f"Feature Similarity: {qr.character_shape_similarity * 100:.1f}% | "
+            f"Slant Consistency: {qr.slant_consistency * 100:.1f}% | "
+            f"Width Consistency: {qr.character_width_consistency * 100:.1f}% | "
+            f"Cursive Connections: {qr.letter_connection_pct:.1f}%\n"
+            f"Word Spacing: {qr.word_spacing_consistency * 100:.1f}% | "
+            f"Baseline: {qr.baseline_consistency * 100:.1f}% | "
+            f"Smoothness: {qr.curve_smoothness * 100:.1f}% | "
+            f"Glyphs: {qr.extracted_glyph_count} extracted / {qr.inferred_glyph_count} fallback"
+        )
+        self.quality_warn_lbl.setText(" ".join(qr.warnings) if qr.warnings else "")
+
+    def _on_page_changed(self, page_num: int) -> None:
+        idx = max(0, page_num - 1)
+        st = self.container.active_state
+        st.selected_page_index = idx
+        st.selected_element_kind = ""
+        st.selected_element_id = ""
+        self.container.editor_bridge.notify_page_changed(idx)
+
+    def _on_pass_view_changed(self) -> None:
+        self.preview_widget.set_multipass_overlay(
+            getattr(self, "_cur_page_passes", []),
+            self.pass_view_combo.currentData(),
+        )
+
+    def _show_page(self, idx: int, *, reset_zoom: bool = True) -> None:
+        st = self.container.active_state
+        traj = st.trajectories
+        doc = ensure_drawing_document(st)
+        if traj is None or doc is None or not (0 <= idx < len(traj.pages)):
+            return
+
+        st.selected_page_index = idx
+        page = traj.pages[idx]
+        dpage = doc.pages[idx] if idx < len(doc.pages) else None
+        machine = st.active_machine
+        pc = st.page_config
+        page_passes = []
+        if machine is not None:
+            plan = build_multipass_plan(traj, machine, orientation=pc.orientation)
+            page_passes = [p for p in plan.passes if p.page_index == idx]
+        self._cur_page_passes = page_passes
+
+        self.pass_view_combo.blockSignals(True)
+        self.pass_view_combo.clear()
+        self.pass_view_combo.addItem("All Passes", None)
+        for pp in page_passes:
+            self.pass_view_combo.addItem(
+                f"Pass {pp.pass_index + 1} (Y {pp.doc_y_start_mm:.0f}..{pp.doc_y_end_mm:.0f} mm)",
+                pp.pass_index,
+            )
+        self.pass_view_combo.setVisible(len(page_passes) > 1)
+        self.pass_view_combo.blockSignals(False)
+
+        self.preview_widget.set_multipass_overlay(page_passes, None)
+        self.preview_widget.set_selection(st.selected_element_kind, st.selected_element_id)
+        self.preview_widget.set_drawing_page(dpage, page, reset_zoom=reset_zoom)
+
+        self.compact_thumbnail.set_page_data(
+            drawing_page=dpage,
+            page_traj=page,
+            page_index=idx,
+            page_count=len(doc.pages),
+            selected_kind=st.selected_element_kind,
+            selected_id=st.selected_element_id,
+        )
+        self.page_thumbnails.refresh(
+            drawing_doc=doc,
+            trajectories=traj,
+            selected_page_index=idx,
+            selected_element_id=st.selected_element_id,
+        )
+        self._refresh_inspector_controls()
+
+        hum = st.synthesis_config.humanization
+        mp_tag = f" | Passes: {len(page_passes)}" if len(page_passes) > 1 else ""
+        self.stats_label.setText(
+            f"Profile: {traj.profile_name} | {pc.preset} ({page.width_mm:.0f}×{page.height_mm:.0f} mm, "
+            f"{pc.orientation.title()}, {'Ruled' if pc.paper_type == 'ruled' else 'Unruled'}){mp_tag} | "
+            f"Cursive: {hum.cursive_connection_pct}% | Scale: {pc.handwriting_scale_pct}% | "
+            f"Pages: {traj.total_pages} | Page {idx + 1} Strokes: {len(page.strokes)} | "
+            f"Path Length: {page.total_writing_length_mm():.1f} mm"
+        )
+        self.doc_info_section.set_summary(f"Page {idx + 1}/{traj.total_pages}")
+        self.page_preview_section.set_summary(f"Page {idx + 1}/{traj.total_pages}")
+
+    def _export_svg(self) -> None:
+        traj = self.container.active_state.trajectories
+        if traj is None or not traj.pages:
+            QMessageBox.warning(self, "No Trajectories", "Generate handwriting trajectories first.")
+            return
+        idx = self.page_spin.value() - 1
+        page = traj.pages[idx]
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Page Vector SVG",
+            str(self.container.config.projects_dir / f"page_{idx + 1}.svg"),
+            "SVG Vector (*.svg)",
+        )
+        if not out_str:
+            return
+        svg = page_to_svg(page, show_pen_up=self.cb_pen_up.isChecked())
+        atomic_write_text(Path(out_str), svg)
+        self.status_message.emit(f"Exported SVG to {Path(out_str).name}")

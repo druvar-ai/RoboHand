@@ -1,0 +1,516 @@
+"""Page 10: G-Code Generator — produce, validate, inspect, and export plotting G-code."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+)
+
+from app.container import ServiceContainer
+from core.document.editor_session import ensure_drawing_document
+from core.gcode.compatibility import (
+    build_inspection_preview_gcode,
+    compare_gcode_files,
+    evaluate_gcode_compatibility,
+)
+from core.gcode.models import GCodeGenerationConfig, GeneratedGCode
+from core.printer.multipass import MultiPassDocumentPlan
+from core.security import atomic_write_text
+from ui.dialogs.confirm_dialog import confirm_destructive_action, confirm_physical_export
+from ui.dialogs.reposition_checkpoint_dialog import RepositionCheckpointDialog
+from ui.pages.base_page import BasePage
+from ui.widgets.paper_surface_safety_widget import PaperSurfaceSafetyWidget
+
+
+class GCodeGeneratorPage(BasePage):
+    page_key = "gcode_generator"
+    page_title = "G-Code Generator"
+    page_subtitle = (
+        "Convert synthesized trajectories into metric absolute G-code (single or multi-pass), "
+        "run safety validation, and export validated files"
+    )
+
+    def __init__(self, container: ServiceContainer, parent=None) -> None:
+        super().__init__(container, parent)
+
+        self.gen_btn = QPushButton("Generate & Validate")
+        self.gen_btn.setToolTip(
+            "Generate & Validate G-code\n"
+            "Generates G-code from the current handwriting and diagram trajectories,\n"
+            "then runs safety and machine-boundary validation.\n"
+            "• Generates new in-memory G-code: Yes\n"
+            "• Validates generated G-code: Yes\n"
+            "• Exports or overwrites disk files: No"
+        )
+        self.gen_btn.clicked.connect(self._generate)
+
+        self.validate_btn = QPushButton("Validate G-code")
+        self.validate_btn.setProperty("secondary", True)
+        self.validate_btn.setToolTip(
+            "Validate Existing G-code\n"
+            "Checks the currently generated G-code for malformed commands, unsafe\n"
+            "movements, out-of-bounds coordinates, and invalid pen-lift operations\n"
+            "without regenerating trajectories.\n"
+            "• Generates new G-code: No\n"
+            "• Validates existing G-code: Yes\n"
+            "• Overwrites anything: No"
+        )
+        self.validate_btn.clicked.connect(self._validate_existing)
+
+        self.sim_btn = QPushButton("Preview G-code")
+        self.sim_btn.setProperty("secondary", True)
+        self.sim_btn.setToolTip(
+            "Preview G-code in Simulator\n"
+            "Opens the G-Code Simulator using the currently generated machine\n"
+            "trajectories to inspect bounds, pen-up travel, and Y-axis passes.\n"
+            "• Generates new G-code: No\n"
+            "• Validates / modifies files: No"
+        )
+        self.sim_btn.clicked.connect(lambda: self.navigate_requested.emit("gcode_simulator"))
+
+        self.checkpoint_btn = QPushButton("Checkpoints...")
+        self.checkpoint_btn.setProperty("secondary", True)
+        self.checkpoint_btn.setToolTip(
+            "Inspect Multi-Pass Repositioning Checkpoints\n"
+            "Opens the manual notebook repositioning guide and settling timer\n"
+            "details between Y-axis passes.\n"
+            "• Generates / validates / overwrites: No (inspection only)"
+        )
+        self.checkpoint_btn.setEnabled(False)
+        self.checkpoint_btn.clicked.connect(self._inspect_checkpoint)
+
+        self.export_pass_btn = QPushButton("Export Passes")
+        self.export_pass_btn.setProperty("secondary", True)
+        self.export_pass_btn.setToolTip(
+            "Export Separate Per-Pass G-code Files\n"
+            "Prompts for a folder and exports separate validated pass files\n"
+            "(handwrite_pass_1.gcode, ...), recommended when firmware pause is unverified.\n"
+            "• Generates new G-code: No (requires valid current G-code)\n"
+            "• Validates before export: Requires passing validation\n"
+            "• Overwrites existing files: Never silently (asks before replacing)"
+        )
+        self.export_pass_btn.setEnabled(False)
+        self.export_pass_btn.clicked.connect(self._export_per_pass_files)
+
+        self.compat_btn = QPushButton("Compat Report")
+        self.compat_btn.setProperty("secondary", True)
+        self.compat_btn.setToolTip(
+            "Show Slicer, Viewer & Firmware Compatibility Report\n"
+            "Displays Anycubic Slicer Next vs Generic Viewer vs Kobra 2 Neo\n"
+            "firmware readiness, heater state (0C), and Spider vs plotter analysis.\n"
+            "• Generates / validates / overwrites: No (inspection report only)"
+        )
+        self.compat_btn.clicked.connect(self._show_compatibility_report)
+
+        self.export_btn = QPushButton("Export G-code")
+        self.export_btn.setToolTip(
+            "Export Validated G-code\n"
+            "Exports the currently generated and validated G-code to a file\n"
+            "location of your choice (preserving separate per-pass files for\n"
+            "unverified multi-pass pause configurations).\n"
+            "• Generates new G-code: No (requires up-to-date validated G-code)\n"
+            "• Validates before export: Requires passing validation\n"
+            "• Overwrites existing files: Never silently (asks before replacing)"
+        )
+        self.export_btn.clicked.connect(self._export_gcode)
+
+        self.header_actions.setSpacing(6)
+        for btn in (
+            self.gen_btn,
+            self.validate_btn,
+            self.sim_btn,
+            self.compat_btn,
+            self.checkpoint_btn,
+            self.export_pass_btn,
+            self.export_btn,
+        ):
+            btn.setFixedHeight(32)
+            btn.setToolTipDuration(15000)
+            btn.setStyleSheet("padding: 4px 10px;")
+            self.header_actions.addWidget(btn)
+
+        self.outdated_banner = QLabel(
+            "⚠ Document geometry or settings changed since this G-code was generated. "
+            "Click 'Generate & Validate' to update before exporting."
+        )
+        self.outdated_banner.setWordWrap(True)
+        self.outdated_banner.setStyleSheet(
+            "background-color: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "border-radius: 6px; padding: 6px 10px; font-weight: 600;"
+        )
+        self.outdated_banner.setVisible(False)
+        self.root_layout.addWidget(self.outdated_banner)
+
+        self.paper_surface_widget = PaperSurfaceSafetyWidget(container)
+        self.paper_surface_widget.calibration_changed.connect(self._on_external_doc_changed)
+        self.root_layout.addWidget(self.paper_surface_widget)
+
+        opts_row = QHBoxLayout()
+        self.cb_pause = QCheckBox("Insert M0 Page-Swap Pause Between Pages")
+        self.cb_pause.setChecked(True)
+        self.cb_accel = QCheckBox("Emit M204 Acceleration Limit")
+        self.export_target_combo = QComboBox()
+        self.export_target_combo.addItem("Target: Native Pen Plotter G-code", "native_plotter")
+        self.export_target_combo.addItem("Target: Inspection & Preview Export (Annotated)", "inspection_preview")
+        self.summary_label = QLabel("Click 'Generate & Validate' to compile current trajectories.")
+        self.summary_label.setWordWrap(True)
+        opts_row.addWidget(self.cb_pause)
+        opts_row.addWidget(self.cb_accel)
+        opts_row.addWidget(self.export_target_combo)
+        opts_row.addWidget(self.summary_label, 1)
+        self.root_layout.addLayout(opts_row)
+
+        split = QHBoxLayout()
+
+        # Left: validation issues
+        val_box = QGroupBox("Safety Validation Report")
+        val_lay = QVBoxLayout(val_box)
+        self.val_table = QTableWidget(0, 4)
+        self.val_table.setHorizontalHeaderLabels(["Severity", "Line", "Code", "Message"])
+        self.val_table.horizontalHeader().setStretchLastSection(True)
+        val_lay.addWidget(self.val_table)
+        split.addWidget(val_box, 2)
+
+        # Right: G-code text preview
+        code_box = QGroupBox("Generated G-Code Output")
+        code_lay = QVBoxLayout(code_box)
+        self.gcode_view = QPlainTextEdit()
+        self.gcode_view.setReadOnly(True)
+        code_lay.addWidget(self.gcode_view)
+        split.addWidget(code_box, 3)
+
+        self.root_layout.addLayout(split, 1)
+        container.editor_bridge.document_changed.connect(self._on_external_doc_changed)
+
+    def on_activated(self) -> None:
+        st = self.container.active_state
+        ensure_drawing_document(st)
+        gen = st.generated_gcode
+        if gen is not None:
+            self._populate(gen)
+        else:
+            self.summary_label.setText("Click 'Generate & Validate' to compile current trajectories.")
+            self.val_table.setRowCount(0)
+            self.gcode_view.clear()
+        self._refresh_action_states()
+
+    def _on_external_doc_changed(self) -> None:
+        self._refresh_action_states()
+
+    def _refresh_action_states(self) -> None:
+        st = self.container.active_state
+        gen = st.generated_gcode
+        has_traj = bool(st.trajectories and st.trajectories.pages)
+        has_machine = st.active_machine is not None
+        has_gen = gen is not None
+        is_outdated = bool(has_gen and st.gcode_outdated)
+        is_valid = bool(has_gen and gen.validation_report.is_valid)
+
+        self.outdated_banner.setVisible(is_outdated)
+        self.gen_btn.setEnabled(has_traj and has_machine)
+        self.validate_btn.setEnabled(has_gen and has_machine)
+        self.sim_btn.setEnabled(has_gen and has_machine)
+        self.checkpoint_btn.setEnabled(bool(has_gen and gen.pause_count > 0))
+        self.export_btn.setEnabled(has_gen and is_valid and not is_outdated)
+        self.export_pass_btn.setEnabled(
+            bool(has_gen and is_valid and not is_outdated and len(gen.per_pass_gcode) > 1)
+        )
+        self.paper_surface_widget.refresh()
+
+    def _generate(self) -> None:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is not None:
+            st.trajectories = doc.to_document_trajectories()
+        if st.trajectories is None or not st.trajectories.pages:
+            QMessageBox.warning(self, "No Trajectories", "Configure Page & generate handwriting first.")
+            return
+        if st.active_machine is None:
+            QMessageBox.warning(self, "No Machine Profile", "Configure a machine profile first.")
+            return
+
+        cfg = GCodeGenerationConfig(
+            orientation=st.page_config.orientation,
+            writing_speed_mm_min=st.synthesis_config.writing_speed_mm_min,
+            include_page_pause=self.cb_pause.isChecked(),
+            emit_accel_limits=self.cb_accel.isChecked(),
+        )
+        st.gcode_config = cfg
+        traj = st.trajectories
+        machine = st.active_machine
+
+        def _work():
+            return self.container.gcode_generator.generate(traj, machine, cfg)
+
+        def _done(gen: GeneratedGCode) -> None:
+            st.generated_gcode = gen
+            st.gcode_outdated = False
+            st.gcode_outdated_reason = ""
+            self._populate(gen)
+            self._refresh_action_states()
+            self.state_changed.emit()
+            self.status_message.emit(
+                f"G-code generated: Valid={gen.validation_report.is_valid}, "
+                f"Pages={gen.page_count}, Lifts={gen.pen_lifts}"
+            )
+
+        self.run_background(_work, busy_message="Generating and validating G-code...", on_success=_done)
+
+    def _validate_existing(self) -> None:
+        """Validate the currently generated G-code without regenerating it."""
+        st = self.container.active_state
+        gen = st.generated_gcode
+        machine = st.active_machine
+        if gen is None:
+            QMessageBox.warning(self, "No G-Code", "Generate G-code first before validating.")
+            return
+        if machine is None:
+            QMessageBox.warning(self, "No Machine Profile", "Configure a machine profile first.")
+            return
+
+        report = self.container.gcode_validator.validate(gen.combined_gcode, machine)
+        gen.validation_report = report
+        self._populate(gen)
+        self._refresh_action_states()
+        status = "PASSED" if report.is_valid else f"FAILED ({report.error_count} error(s))"
+        self.status_message.emit(f"Validated existing G-code: {status}, {report.warning_count} warning(s).")
+
+    def _populate(self, gen: GeneratedGCode) -> None:
+        rep = gen.validation_report
+        status = "PASSED" if rep.is_valid else f"FAILED ({rep.error_count} errors)"
+        mp_tag = f" | Passes: {gen.pass_count}, Pauses: {gen.pause_count}" if gen.pass_count > gen.page_count else ""
+        stale_tag = " [OUTDATED]" if self.container.active_state.gcode_outdated else ""
+        self.summary_label.setText(
+            f"Validation: {status}{stale_tag} | Pages: {gen.page_count}{mp_tag} | "
+            f"Write: {gen.total_writing_length_mm:.1f} mm | "
+            f"Lifts: {gen.pen_lifts} | Est. Time: {gen.estimated_duration_s:.1f} s [ESTIMATE]"
+        )
+
+        issues = rep.errors + rep.warnings
+        self.val_table.setRowCount(len(issues))
+        for r, issue in enumerate(issues):
+            self.val_table.setItem(r, 0, QTableWidgetItem(issue.severity))
+            self.val_table.setItem(r, 1, QTableWidgetItem(str(issue.line_number)))
+            self.val_table.setItem(r, 2, QTableWidgetItem(issue.code))
+            self.val_table.setItem(r, 3, QTableWidgetItem(issue.message))
+
+        lines = gen.combined_gcode.splitlines()
+        if len(lines) > 5000:
+            preview = "\n".join(lines[:5000]) + f"\n... ({len(lines) - 5000} more lines truncated in viewer)"
+        else:
+            preview = gen.combined_gcode
+        self.gcode_view.setPlainText(preview)
+
+    def _inspect_checkpoint(self) -> None:
+        gen = self.container.active_state.generated_gcode
+        if gen is None or not gen.multipass_plan:
+            return
+        plan = MultiPassDocumentPlan.model_validate(gen.multipass_plan)
+        if not plan.checkpoints:
+            QMessageBox.information(self, "Single Pass", "No repositioning checkpoints required.")
+            return
+        dlg = RepositionCheckpointDialog(
+            plan.checkpoints[0],
+            preview_next_callback=lambda _p_idx: self.navigate_requested.emit("gcode_simulator"),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _confirm_overwrite_if_needed(self, paths: list[Path]) -> bool:
+        existing = [p for p in paths if p.exists()]
+        if not existing:
+            return True
+        names = "\n".join(f"- {p.name}" for p in existing[:6])
+        return confirm_destructive_action(
+            self,
+            "Confirm Overwrite",
+            f"The following G-code file(s) already exist:\n{names}\n\nReplace existing file(s)?",
+        )
+
+    def _export_per_pass_files(self) -> None:
+        st = self.container.active_state
+        gen = st.generated_gcode
+        machine = st.active_machine
+        if gen is None or len(gen.per_pass_gcode) <= 1:
+            return
+        if st.gcode_outdated:
+            QMessageBox.warning(
+                self,
+                "Outdated G-Code",
+                "Document geometry changed since G-code was generated. Click 'Generate & Validate' first.",
+            )
+            return
+        if not confirm_physical_export(
+            self,
+            is_calibrated=bool(machine.is_calibrated) if machine else False,
+            validation_valid=gen.validation_report.is_valid,
+            machine=machine,
+            validation_report=gen.validation_report,
+            gcode_outdated=st.gcode_outdated,
+        ):
+            return
+        out_dir = QFileDialog.getExistingDirectory(
+            self,
+            "Select Folder for Per-Pass G-Code Files",
+            str(self.container.config.projects_dir),
+        )
+        if not out_dir:
+            return
+        out_path = Path(out_dir)
+        targets = [out_path / f"handwrite_pass_{idx + 1}.gcode" for idx in range(len(gen.per_pass_gcode))]
+        if not self._confirm_overwrite_if_needed(targets):
+            return
+        for target, pass_gcode in zip(targets, gen.per_pass_gcode):
+            atomic_write_text(target, pass_gcode)
+        self.status_message.emit(f"Exported {len(targets)} separate per-pass G-code files to {out_path.name}")
+        QMessageBox.information(
+            self,
+            "Per-Pass G-Code Exported",
+            "Exported separate safe per-pass G-code files:\n"
+            + "\n".join(f"- {t.name}" for t in targets)
+            + "\n\nReposition the notebook manually before running each subsequent pass file.",
+        )
+
+    def _show_compatibility_report(self) -> None:
+        st = self.container.active_state
+        gen = st.generated_gcode
+        machine = st.active_machine
+        target = self.export_target_combo.currentData() or "native_plotter"
+        gcode_txt = gen.combined_gcode if gen is not None else ""
+        if target == "inspection_preview" and gen is not None and machine is not None:
+            gcode_txt = build_inspection_preview_gcode(gcode_txt, machine, generated=gen)
+
+        rep = evaluate_gcode_compatibility(
+            gcode_txt,
+            machine,
+            export_target=target,  # type: ignore[arg-type]
+            validation_report=(gen.validation_report if gen else None),
+            gcode_outdated=st.gcode_outdated,
+        )
+        sections = [rep.format_text()]
+
+        # If workspace has Spider-0.2-19m-PLA.gcode and handwrite_job.gcode, show empirical comparison
+        root_dir = Path(__file__).resolve().parent.parent.parent
+        hw_sample = root_dir / "handwrite_job.gcode"
+        sp_sample = root_dir / "Spider-0.2-19m-PLA.gcode"
+        if hw_sample.exists() and sp_sample.exists():
+            cmp_rep = compare_gcode_files(hw_sample, sp_sample)
+            sections.append(
+                "\n=== Empirical Comparison: handwrite_job.gcode vs Spider-0.2-19m-PLA.gcode ===\n"
+                + cmp_rep.summary_text
+                + "\n"
+                + "\n".join(f"• {d}" for d in cmp_rep.slicer_import_differences)
+            )
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("G-Code & Anycubic Slicer Next Compatibility Report")
+        dlg.resize(760, 560)
+        lay = QVBoxLayout(dlg)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText("\n".join(sections))
+        lay.addWidget(txt, 1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        lay.addWidget(close_btn)
+        dlg.exec()
+
+    def _export_gcode(self) -> None:
+        st = self.container.active_state
+        gen = st.generated_gcode
+        machine = st.active_machine
+        if gen is None:
+            QMessageBox.warning(self, "Nothing Generated", "Generate & validate G-code first.")
+            return
+        if st.gcode_outdated:
+            QMessageBox.warning(
+                self,
+                "Outdated G-Code",
+                "Document geometry changed since G-code was generated. Click 'Generate & Validate' first.",
+            )
+            return
+
+        target = self.export_target_combo.currentData() or "native_plotter"
+        if target == "inspection_preview":
+            if machine is None:
+                QMessageBox.warning(self, "No Machine Profile", "Select a machine profile first.")
+                return
+            out_str, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Inspection & Preview G-Code (Viewing Only)",
+                str(self.container.config.projects_dir / "handwrite_inspection_preview.gcode"),
+                "G-Code Files (*.gcode)",
+            )
+            if not out_str:
+                return
+            dest = Path(out_str)
+            if not self._confirm_overwrite_if_needed([dest]):
+                return
+            preview_txt = build_inspection_preview_gcode(gen.combined_gcode, machine, generated=gen)
+            atomic_write_text(dest, preview_txt)
+            self.status_message.emit(f"Exported annotated Inspection & Preview G-code to {dest.name}")
+            return
+
+        if not confirm_physical_export(
+            self,
+            is_calibrated=bool(machine.is_calibrated) if machine else False,
+            validation_valid=gen.validation_report.is_valid,
+            machine=machine,
+            validation_report=gen.validation_report,
+            gcode_outdated=st.gcode_outdated,
+        ):
+            return
+
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Validated G-Code",
+            str(self.container.config.projects_dir / "handwrite_job.gcode"),
+            "G-Code Files (*.gcode)",
+        )
+        if not out_str:
+            return
+        dest = Path(out_str)
+
+        # Preserve separate per-pass files when unverified multi-pass pause is configured
+        unverified_multipass = (
+            len(gen.per_pass_gcode) > 1
+            and machine is not None
+            and (not machine.pause_firmware_verified or machine.pause_command == "SEPARATE_FILES")
+        )
+        if unverified_multipass:
+            stem = dest.stem
+            pass_paths = [dest.parent / f"{stem}_pass_{i + 1}.gcode" for i in range(len(gen.per_pass_gcode))]
+            if not self._confirm_overwrite_if_needed(pass_paths):
+                return
+            for ppath, pcode in zip(pass_paths, gen.per_pass_gcode):
+                atomic_write_text(ppath, pcode)
+            self.status_message.emit(
+                f"Exported {len(pass_paths)} separate pass files (pause firmware unverified)"
+            )
+            QMessageBox.information(
+                self,
+                "Separate Per-Pass Files Preserved",
+                "Because firmware multi-pass pause is unverified or set to SEPARATE_FILES,\n"
+                "exported separate safe pass files instead of a single paused job:\n"
+                + "\n".join(f"- {p.name}" for p in pass_paths),
+            )
+            return
+
+        if not self._confirm_overwrite_if_needed([dest]):
+            return
+        atomic_write_text(dest, gen.combined_gcode)
+        self.status_message.emit(f"Exported validated G-code to {dest.name}")
