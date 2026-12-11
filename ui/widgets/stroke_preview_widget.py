@@ -5,20 +5,25 @@ from __future__ import annotations
 import json
 import time
 
-from PySide6.QtCore import QMimeData, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QContextMenuEvent,
     QDrag,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
+    QImage,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMenu, QPlainTextEdit, QWidget
 
 from core.diagram.diagram_models import BBox, DrawingPage
 from core.geometry.strokes import PageTrajectories, VectorStroke
@@ -90,11 +95,103 @@ def _find_selected_bbox(
         for db in drawing_page.diagram_blocks:
             if db.diagram_id == selected_id:
                 return db.bbox_mm
+    elif selected_kind == "image":
+        for im in getattr(drawing_page, "image_blocks", []):
+            if im.image_id == selected_id:
+                return im.bbox_mm
+    elif selected_kind == "separator":
+        for sp in getattr(drawing_page, "separator_blocks", []):
+            if sp.id == selected_id:
+                return sp.bbox_mm
     elif selected_kind == "reserved":
         for rr in drawing_page.reserved_regions:
             if rr.diagram_id == selected_id:
                 return rr.bbox_mm
     return None
+
+
+def _draw_image_blocks(
+    painter: QPainter,
+    drawing_page: DrawingPage | None,
+    *,
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    exclude_element: tuple[str, str] | None = None,
+) -> None:
+    if drawing_page is None:
+        return
+    for im in getattr(drawing_page, "image_blocks", []):
+        if exclude_element == ("image", im.image_id):
+            continue
+        raw = im.get_image_bytes()
+        if not raw:
+            continue
+        qimg = QImage.fromData(raw)
+        if qimg.isNull():
+            continue
+        cb = im.crop_box
+        src_rect = QRectF(
+            cb.x0 * qimg.width(),
+            cb.y0 * qimg.height(),
+            max(1.0, cb.width * qimg.width()),
+            max(1.0, cb.height * qimg.height()),
+        )
+        dst_rect = QRectF(
+            origin_x + im.bbox_mm.x0 * scale,
+            origin_y + im.bbox_mm.y0 * scale,
+            max(4.0, im.bbox_mm.width * scale),
+            max(4.0, im.bbox_mm.height * scale),
+        )
+        painter.save()
+        if abs(im.rotation_deg) > 0.1:
+            painter.translate(dst_rect.center())
+            painter.rotate(im.rotation_deg)
+            painter.translate(-dst_rect.center())
+        painter.drawImage(dst_rect, qimg, src_rect)
+        painter.restore()
+
+
+def _draw_rulers_overlay(
+    painter: QPainter,
+    *,
+    widget_rect: QRect,
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    pw_mm: float,
+    ph_mm: float,
+    pal,
+) -> None:
+    ruler_h = 18.0
+    ruler_w = 22.0
+    bg = QColor(pal.secondary_bg)
+    bg.setAlpha(235)
+    painter.fillRect(QRectF(0.0, 0.0, float(widget_rect.width()), ruler_h), bg)
+    painter.fillRect(QRectF(0.0, ruler_h, ruler_w, float(widget_rect.height()) - ruler_h), bg)
+    painter.setPen(QPen(QColor(pal.border), 0.9))
+    painter.drawLine(QPointF(0.0, ruler_h), QPointF(float(widget_rect.width()), ruler_h))
+    painter.drawLine(QPointF(ruler_w, 0.0), QPointF(ruler_w, float(widget_rect.height())))
+
+    font = QFont("Segoe UI", 7)
+    painter.setFont(font)
+    painter.setPen(QColor(pal.secondary_text))
+    step_mm = 10 if scale >= 2.2 else 20
+    x_mm = 0
+    while x_mm <= int(pw_mm) + 1:
+        px = origin_x + x_mm * scale
+        if px >= ruler_w:
+            painter.drawLine(QPointF(px, ruler_h - 5.0), QPointF(px, ruler_h))
+            painter.drawText(QPointF(px + 2.0, ruler_h - 5.0), str(x_mm))
+        x_mm += step_mm
+
+    y_mm = 0
+    while y_mm <= int(ph_mm) + 1:
+        py = origin_y + y_mm * scale
+        if py >= ruler_h:
+            painter.drawLine(QPointF(ruler_w - 5.0, py), QPointF(ruler_w, py))
+            painter.drawText(QPointF(2.0, py + 9.0), str(y_mm))
+        y_mm += step_mm
 
 
 def render_page_onto_painter(
@@ -106,10 +203,14 @@ def render_page_onto_painter(
     theme_name: str = "light_green",
     stroke_thickness_pct: int = 100,
     show_pen_up: bool = False,
+    show_margins: bool = True,
+    show_layout_bounds: bool = True,
     pass_plans: list | None = None,
     active_pass_index: int | None = None,
     selected_kind: str = "",
     selected_id: str = "",
+    selected_table_cell: tuple[str, int, int] | None = None,
+    multi_selected: set[tuple[str, str]] | None = None,
     live_ghost_box: tuple[str, str, BBox] | None = None,
     active_guides: list[tuple[str, float]] | None = None,
     show_selection_handles: bool = True,
@@ -140,13 +241,33 @@ def render_page_onto_painter(
     painter.setPen(QPen(QColor(pal.border), 1.4 if compact_mode else 1.8))
     painter.drawRect(paper_rect)
 
-    # Printable margin frame
+    # Printable margin frame & optional multi-column guides
     mx = origin_x + page.margin_left_mm * scale
     my = origin_y + page.margin_top_mm * scale
     mw = max(0.0, (pw - page.margin_left_mm - page.margin_right_mm) * scale)
     mh = max(0.0, (ph - page.margin_top_mm - page.margin_bottom_mm) * scale)
-    painter.setPen(QPen(QColor(pal.secondary_accent), 0.75 if compact_mode else 1.0, Qt.PenStyle.DashLine))
-    painter.drawRect(QRectF(mx, my, mw, mh))
+    if show_margins:
+        painter.setPen(QPen(QColor(pal.secondary_accent), 0.75 if compact_mode else 1.0, Qt.PenStyle.DashLine))
+        painter.drawRect(QRectF(mx, my, mw, mh))
+        cols = getattr(drawing_page, "columns", 1) if drawing_page is not None else 1
+        if cols > 1 and not compact_mode:
+            col_gap = 6.0 * scale
+            col_w = max(4.0, (mw - col_gap * (cols - 1)) / cols)
+            col_pen = QPen(QColor(pal.secondary_accent), 0.7, Qt.PenStyle.DotLine)
+            painter.setPen(col_pen)
+            for ci in range(1, cols):
+                gx = mx + ci * col_w + (ci - 0.5) * col_gap
+                painter.drawLine(QPointF(gx, my), QPointF(gx, my + mh))
+
+    # Embedded raster image blocks rendered beneath handwritten & diagram paths
+    _draw_image_blocks(
+        painter,
+        drawing_page,
+        origin_x=origin_x,
+        origin_y=origin_y,
+        scale=scale,
+        exclude_element=exclude_element,
+    )
 
     # Ruled baseline guides
     if getattr(page, "paper_type", "unruled") == "ruled":
@@ -306,11 +427,29 @@ def render_page_onto_painter(
         if compiled_table_path is not None and not compiled_table_path.isEmpty():
             _draw_mm_path(painter, compiled_table_path, origin_x=origin_x, origin_y=origin_y, scale=scale, pen=diagram_pen)
 
+    # Preview-only semantic text-color highlight tint overlay (non-destructive)
+    if drawing_page is not None and not compact_mode:
+        for tb in drawing_page.text_blocks:
+            if exclude_element == ("text", tb.id):
+                continue
+            tcol = getattr(getattr(tb, "formatting", None), "text_color", "")
+            if tcol and tb.strokes:
+                c_pen = QPen(QColor(tcol), pen_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                _draw_mm_path(painter, build_strokes_painter_path(tb.strokes), origin_x=origin_x, origin_y=origin_y, scale=scale, pen=c_pen)
+
     # Subtle element boundaries + Selection box / Handles / Live ghost / Guides
     if drawing_page is not None:
-        if not compact_mode:
+        if show_layout_bounds and not compact_mode:
             subtle_pen = QPen(QColor(79, 143, 98, 55), 0.9, Qt.PenStyle.DotLine)
             painter.setPen(subtle_pen)
+            for tb in drawing_page.text_blocks:
+                r = QRectF(
+                    origin_x + tb.bbox_mm.x0 * scale,
+                    origin_y + tb.bbox_mm.y0 * scale,
+                    tb.bbox_mm.width * scale,
+                    tb.bbox_mm.height * scale,
+                )
+                painter.drawRect(r)
             for db in drawing_page.diagram_blocks:
                 r = QRectF(
                     origin_x + db.bbox_mm.x0 * scale,
@@ -327,6 +466,45 @@ def render_page_onto_painter(
                     tbl.bbox_mm.height * scale,
                 )
                 painter.drawRect(r)
+            for im in getattr(drawing_page, "image_blocks", []):
+                r = QRectF(
+                    origin_x + im.bbox_mm.x0 * scale,
+                    origin_y + im.bbox_mm.y0 * scale,
+                    im.bbox_mm.width * scale,
+                    im.bbox_mm.height * scale,
+                )
+                painter.drawRect(r)
+
+        if selected_table_cell is not None and not compact_mode:
+            t_id, sel_r, sel_c = selected_table_cell
+            tbl = next((t for t in getattr(drawing_page, "table_blocks", []) if t.table_id == t_id), None)
+            if tbl is not None:
+                cell = next((c for c in tbl.cells if c.row == sel_r and c.col == sel_c), None)
+                if cell is not None:
+                    cr = QRectF(
+                        origin_x + cell.bbox_mm.x0 * scale,
+                        origin_y + cell.bbox_mm.y0 * scale,
+                        cell.bbox_mm.width * scale,
+                        cell.bbox_mm.height * scale,
+                    )
+                    painter.fillRect(cr, QColor(47, 111, 78, 34))
+                    painter.setPen(QPen(QColor(pal.primary_accent), 1.6))
+                    painter.drawRect(cr)
+
+        if multi_selected and not compact_mode:
+            painter.setPen(QPen(QColor(pal.secondary_accent), 1.3, Qt.PenStyle.DashLine))
+            for mk, mid in multi_selected:
+                if (mk, mid) == (selected_kind, selected_id):
+                    continue
+                mbox = _find_selected_bbox(drawing_page, mk, mid)
+                if mbox is not None:
+                    mr = QRectF(
+                        origin_x + mbox.x0 * scale,
+                        origin_y + mbox.y0 * scale,
+                        mbox.width * scale,
+                        mbox.height * scale,
+                    ).adjusted(-2.0, -2.0, 2.0, 2.0)
+                    painter.drawRect(mr)
 
         if show_selection_handles and selected_kind and selected_id:
             sel_box = _find_selected_bbox(drawing_page, selected_kind, selected_id)
@@ -350,7 +528,7 @@ def render_page_onto_painter(
                     br = sr.bottomRight()
                     painter.setPen(QPen(QColor("#FFFFFF"), 1.2))
                     painter.setBrush(
-                        QColor(pal.warning if selected_kind in {"diagram", "table"} else pal.primary_accent)
+                        QColor(pal.warning if selected_kind in {"diagram", "table", "image"} else pal.primary_accent)
                     )
                     painter.drawRect(QRectF(br.x() - 4.5, br.y() - 4.5, 9.0, 9.0))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -380,17 +558,72 @@ def render_page_onto_painter(
     return origin_x, origin_y, scale
 
 
-class StrokePreviewWidget(QWidget):
-    """High-FPS interactive vector handwriting, table & diagram canvas with QPixmap + QPainterPath caching."""
+class InlineTextEditOverlay(QPlainTextEdit):
+    """Frameless in-place text editor overlay anchored directly over a paragraph or table cell."""
 
-    element_selected = Signal(str, str)  # (kind: ""|"text"|"table"|"diagram"|"reserved", element_id)
+    commit_requested = Signal(str)
+    cancel_requested = Signal()
+
+    def __init__(self, initial_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(initial_text, parent)
+        self.setFrameShape(QPlainTextEdit.Shape.Box)
+        self.setStyleSheet(
+            "QPlainTextEdit {"
+            "  background-color: rgba(255, 255, 252, 238);"
+            "  color: #163022;"
+            "  border: 2px solid #2F6F4E;"
+            "  border-radius: 4px;"
+            "  padding: 3px;"
+            "  font-family: 'Segoe UI';"
+            "  font-size: 11pt;"
+            "}"
+        )
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cursor = self.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.setTextCursor(cursor)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.cancel_requested.emit()
+            return
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and (
+            event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            self.commit_requested.emit(self.toPlainText())
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.commit_requested.emit(self.toPlainText())
+
+
+class StrokePreviewWidget(QWidget):
+    """High-FPS interactive vector handwriting, table, diagram & image canvas with inline editing."""
+
+    element_selected = Signal(str, str)  # (kind, element_id)
+    multi_selection_changed = Signal(list)  # list[tuple[str, str]]
+    table_cell_selected = Signal(str, int, int)  # (table_id, row, col)
     text_moved = Signal(str, float, float)  # (block_id, dx_mm, dy_mm)
     table_moved = Signal(str, float, float)  # (table_id, dx_mm, dy_mm)
     table_resized = Signal(str, float)  # (table_id, new_width_mm)
     diagram_moved = Signal(str, float, float)  # (diagram_id, dx_mm, dy_mm)
     diagram_resized = Signal(str, float)  # (diagram_id, new_width_mm)
+    diagram_double_clicked = Signal(str)  # (diagram_id)
+    image_moved = Signal(str, float, float)  # (image_id, dx_mm, dy_mm)
+    image_resized = Signal(str, float)  # (image_id, new_width_mm)
+    separator_moved = Signal(str, float, float)  # (sep_id, dx_mm, dy_mm)
+    inline_text_committed = Signal(str, str)  # (block_id, new_text)
+    inline_cell_committed = Signal(str, int, int, str)  # (table_id, row, col, new_text)
     library_diagram_dropped = Signal(str)  # (diagram_uid)
     zoom_changed = Signal(float)
+    request_move_prev_page = Signal()
+    request_move_next_page = Signal()
+    request_move_to_page = Signal()
+    request_duplicate_element = Signal()
+    request_delete_element = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, scroll_sized: bool = False) -> None:
         super().__init__(parent)
@@ -409,7 +642,16 @@ class StrokePreviewWidget(QWidget):
 
         self._selected_kind: str = ""
         self._selected_id: str = ""
+        self._selected_table_cell: tuple[str, int, int] | None = None
+        self._multi_selected: set[tuple[str, str]] = set()
         self._snap_enabled: bool = True
+        self._snap_grid_mm: float = 0.0
+        self._show_rulers: bool = False
+        self._show_margins: bool = True
+        self._show_layout_bounds: bool = True
+        self._inline_editor: InlineTextEditOverlay | None = None
+        self._inline_target: tuple[str, Any] | None = None
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._drag_mode: str = ""  # "pan" | "move_text" | "move_table" | "resize_table" | "move_diagram" | "resize_diagram"
         self._drag_start_px = QPointF(0.0, 0.0)
@@ -487,6 +729,20 @@ class StrokePreviewWidget(QWidget):
                     build_strokes_painter_path(db.all_strokes()),
                     db.bbox_mm,
                 )
+            for im in reversed(getattr(self._drawing_page, "image_blocks", [])):
+                self._hit_index.append(("image", im.image_id, im.bbox_mm))
+                self._element_paths[("image", im.image_id)] = (
+                    QPainterPath(),
+                    build_strokes_painter_path(im.traced_strokes) if im.trace_enabled else QPainterPath(),
+                    im.bbox_mm,
+                )
+            for sp in reversed(getattr(self._drawing_page, "separator_blocks", [])):
+                self._hit_index.append(("separator", sp.id, sp.bbox_mm))
+                self._element_paths[("separator", sp.id)] = (
+                    QPainterPath(),
+                    build_strokes_painter_path([sp.stroke]),
+                    sp.bbox_mm,
+                )
             for tb in reversed(self._drawing_page.text_blocks):
                 self._hit_index.append(("text", tb.id, tb.bbox_mm))
                 self._element_paths[("text", tb.id)] = (
@@ -513,10 +769,40 @@ class StrokePreviewWidget(QWidget):
     def set_snap_enabled(self, enabled: bool) -> None:
         self._snap_enabled = bool(enabled)
 
+    def set_snap_grid_mm(self, grid_mm: float) -> None:
+        self._snap_grid_mm = max(0.0, float(grid_mm))
+
+    def set_show_rulers(self, show: bool) -> None:
+        if show != self._show_rulers:
+            self._show_rulers = bool(show)
+            self._invalidate_pixmap_cache()
+            self.update()
+
+    def set_show_margins(self, show: bool) -> None:
+        if show != self._show_margins:
+            self._show_margins = bool(show)
+            self._invalidate_pixmap_cache()
+            self.update()
+
+    def set_show_layout_bounds(self, show: bool) -> None:
+        if show != self._show_layout_bounds:
+            self._show_layout_bounds = bool(show)
+            self._invalidate_pixmap_cache()
+            self.update()
+
+    def selected_items(self) -> list[tuple[str, str]]:
+        return list(self._multi_selected)
+
+    def selected_table_cell(self) -> tuple[str, int, int] | None:
+        return self._selected_table_cell
+
     def set_selection(self, kind: str, element_id: str) -> None:
         if kind != self._selected_kind or element_id != self._selected_id:
             self._selected_kind = kind
             self._selected_id = element_id
+            self._multi_selected = {(kind, element_id)} if (kind and element_id) else set()
+            if kind != "table":
+                self._selected_table_cell = None
             self._invalidate_pixmap_cache()
             self.update()
 
@@ -589,6 +875,26 @@ class StrokePreviewWidget(QWidget):
 
     def zoom_out(self) -> None:
         self.set_zoom(self._zoom / 1.2)
+
+    def fit_to_width(self) -> None:
+        """Zoom so the physical page width fits cleanly inside the current viewport width."""
+        if self._page is None:
+            return
+        vw = float(self.parentWidget().width() if self.parentWidget() else self.width())
+        vh = float(self.parentWidget().height() if self.parentWidget() else self.height())
+        fit_w = max(0.1, (vw - 48.0) / max(1.0, self._page.width_mm))
+        fit_scale = min(
+            max(0.1, (vw - 48.0) / max(1.0, self._page.width_mm)),
+            max(0.1, (vh - 48.0) / max(1.0, self._page.height_mm)),
+        )
+        new_zoom = max(0.25, min(8.0, fit_w / max(0.1, fit_scale)))
+        self._zoom_mode = "fit_width"
+        self._zoom = new_zoom
+        self._pan_offset = QPointF(0.0, 0.0)
+        self._invalidate_pixmap_cache()
+        self._update_scroll_geometry()
+        self.update()
+        self.zoom_changed.emit(self._zoom)
 
     def fit_to_window(self) -> None:
         self._zoom_mode = "fit"
@@ -704,6 +1010,8 @@ class StrokePreviewWidget(QWidget):
             elif abs((tx + bw) - x_max) < tol:
                 tx = x_max - bw
                 self._active_guides.append(("v", x_max))
+            elif self._snap_grid_mm >= 1.0:
+                tx = round(tx / self._snap_grid_mm) * self._snap_grid_mm
 
             if abs((ty + bh * 0.5) - center_y) < tol:
                 ty = center_y - bh * 0.5
@@ -711,6 +1019,8 @@ class StrokePreviewWidget(QWidget):
             elif abs(ty - y_min) < tol:
                 ty = y_min
                 self._active_guides.append(("h", y_min))
+            elif self._snap_grid_mm >= 1.0:
+                ty = round(ty / self._snap_grid_mm) * self._snap_grid_mm
 
             if self._drawing_page is not None:
                 if self._snap_box_owner != self._selected_id:
@@ -757,9 +1067,24 @@ class StrokePreviewWidget(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
-        if event.button() == Qt.MouseButton.MiddleButton or event.button() == Qt.MouseButton.RightButton:
+        if event.button() == Qt.MouseButton.MiddleButton:
             self._drag_mode = "pan"
             self._drag_last_px = pos
+            return
+
+        if event.button() == Qt.MouseButton.RightButton:
+            if self._drawing_page is not None:
+                mx, my = self._px_to_mm(pos)
+                for kind, eid, bbox in self._hit_index:
+                    if bbox.contains_point(mx, my, margin=2.0):
+                        if self._selected_kind != kind or self._selected_id != eid:
+                            self._selected_kind = kind
+                            self._selected_id = eid
+                            self._invalidate_pixmap_cache()
+                            self.element_selected.emit(kind, eid)
+                            self.update()
+                        break
+            self._drag_mode = ""
             return
 
         if event.button() != Qt.MouseButton.LeftButton or self._page is None:
@@ -771,8 +1096,8 @@ class StrokePreviewWidget(QWidget):
             ox, oy, scale = self._paper_transform()
             mx, my = self._px_to_mm(pos)
 
-            # Check resize handle of currently selected diagram or table first
-            if self._selected_kind in {"diagram", "table"} and self._selected_id:
+            # Check resize handle of currently selected diagram, table, or image first
+            if self._selected_kind in {"diagram", "table", "image"} and self._selected_id:
                 entry = self._element_paths.get((self._selected_kind, self._selected_id))
                 sel_bbox = entry[2] if entry is not None else _find_selected_bbox(
                     self._drawing_page, self._selected_kind, self._selected_id
@@ -791,8 +1116,27 @@ class StrokePreviewWidget(QWidget):
             # Spatial front-to-back hit-testing using compiled _hit_index
             for kind, eid, bbox in self._hit_index:
                 if bbox.contains_point(mx, my, margin=2.0):
+                    shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                    if shift_held:
+                        pair = (kind, eid)
+                        if pair in self._multi_selected:
+                            self._multi_selected.remove(pair)
+                        else:
+                            self._multi_selected.add(pair)
+                        self.multi_selection_changed.emit(list(self._multi_selected))
+                    else:
+                        self._multi_selected = {(kind, eid)}
                     self._selected_kind = kind
                     self._selected_id = eid
+                    self._selected_table_cell = None
+                    if kind == "table":
+                        tbl = next((t for t in self._drawing_page.table_blocks if t.table_id == eid), None)
+                        if tbl is not None:
+                            for cell in tbl.cells:
+                                if cell.bbox_mm.contains_point(mx, my, margin=0.2):
+                                    self._selected_table_cell = (eid, cell.row, cell.col)
+                                    self.table_cell_selected.emit(eid, cell.row, cell.col)
+                                    break
                     self._drag_start_px = pos
                     self._drag_last_px = pos
                     if kind == "reserved":
@@ -805,9 +1149,11 @@ class StrokePreviewWidget(QWidget):
                     self.update()
                     return
 
-            if self._selected_kind or self._selected_id:
+            if self._selected_kind or self._selected_id or self._multi_selected:
                 self._selected_kind = ""
                 self._selected_id = ""
+                self._selected_table_cell = None
+                self._multi_selected.clear()
                 self._invalidate_pixmap_cache()
                 self.element_selected.emit("", "")
                 self.update()
@@ -870,8 +1216,8 @@ class StrokePreviewWidget(QWidget):
             self._live_ghost_box = ("diagram", self._selected_id, gb)
             self.update(self._dirty_rect_for_drag(gb))
 
-        elif self._drag_mode in {"move_text", "move_table"}:
-            kind = "text" if self._drag_mode == "move_text" else "table"
+        elif self._drag_mode in {"move_text", "move_table", "move_image", "move_separator"}:
+            kind = self._drag_mode.replace("move_", "")
             entry = self._element_paths.get((kind, self._selected_id))
             if entry is None:
                 return
@@ -888,8 +1234,8 @@ class StrokePreviewWidget(QWidget):
             self._live_ghost_box = (kind, self._selected_id, gb)
             self.update(self._dirty_rect_for_drag(gb))
 
-        elif self._drag_mode in {"resize_diagram", "resize_table"}:
-            kind = "diagram" if self._drag_mode == "resize_diagram" else "table"
+        elif self._drag_mode in {"resize_diagram", "resize_table", "resize_image"}:
+            kind = self._drag_mode.replace("resize_", "")
             entry = self._element_paths.get((kind, self._selected_id))
             if entry is None:
                 return
@@ -898,7 +1244,7 @@ class StrokePreviewWidget(QWidget):
             cur_x_mm = (pos.x() - ox) / max(1e-3, scale)
             cur_y_mm = (pos.y() - oy) / max(1e-3, scale)
             aspect = max(0.1, orig_box.height / max(1e-3, orig_box.width))
-            min_w = 25.0 if kind == "table" else 15.0
+            min_w = 25.0 if kind == "table" else (12.0 if kind == "image" else 15.0)
             cand_w = max(min_w, max(cur_x_mm - orig_box.x0, (cur_y_mm - orig_box.y0) / aspect))
             cand_h = cand_w * aspect
             gb = BBox(
@@ -945,8 +1291,194 @@ class StrokePreviewWidget(QWidget):
             elif mode == "resize_diagram" and kind == "diagram":
                 if abs(gb.width - orig_box.width) >= 0.5:
                     self.diagram_resized.emit(eid, gb.width)
+            elif mode == "move_image" and kind == "image":
+                dx, dy = gb.x0 - orig_box.x0, gb.y0 - orig_box.y0
+                if abs(dx) >= 0.4 or abs(dy) >= 0.4:
+                    self.image_moved.emit(eid, dx, dy)
+            elif mode == "resize_image" and kind == "image":
+                if abs(gb.width - orig_box.width) >= 0.5:
+                    self.image_resized.emit(eid, gb.width)
+            elif mode == "move_separator" and kind == "separator":
+                dx, dy = gb.x0 - orig_box.x0, gb.y0 - orig_box.y0
+                if abs(dx) >= 0.4 or abs(dy) >= 0.4:
+                    self.separator_moved.emit(eid, dx, dy)
 
         self.update()
+
+    def _close_inline_editor(self) -> None:
+        if self._inline_editor is not None:
+            ed = self._inline_editor
+            self._inline_editor = None
+            self._inline_target = None
+            ed.deleteLater()
+
+    def _on_inline_commit(self, text: str) -> None:
+        target = self._inline_target
+        self._close_inline_editor()
+        if target is None:
+            return
+        mode, payload = target
+        if mode == "text":
+            self.inline_text_committed.emit(str(payload), text)
+        elif mode == "cell":
+            tbl_id, row_i, col_i = payload
+            self.inline_cell_committed.emit(str(tbl_id), int(row_i), int(col_i), text)
+
+    def begin_inline_edit_selected(self) -> bool:
+        """Open live inline text cursor overlay directly on selected text block or table cell."""
+        if self._drawing_page is None:
+            return False
+        self._close_inline_editor()
+        ox, oy, scale = self._paper_transform()
+
+        if self._selected_kind == "text" and self._selected_id:
+            tb = next((t for t in self._drawing_page.text_blocks if t.id == self._selected_id), None)
+            if tb is None:
+                return False
+            rect = QRect(
+                int(ox + tb.bbox_mm.x0 * scale) - 2,
+                int(oy + tb.bbox_mm.y0 * scale) - 2,
+                max(140, int(tb.bbox_mm.width * scale) + 12),
+                max(36, int(tb.bbox_mm.height * scale) + 12),
+            )
+            ed = InlineTextEditOverlay(tb.text, self)
+            ed.setGeometry(rect)
+            ed.commit_requested.connect(self._on_inline_commit)
+            ed.cancel_requested.connect(self._close_inline_editor)
+            self._inline_editor = ed
+            self._inline_target = ("text", tb.id)
+            ed.show()
+            ed.setFocus()
+            return True
+
+        if self._selected_kind == "table" and self._selected_id:
+            tbl = next((t for t in self._drawing_page.table_blocks if t.table_id == self._selected_id), None)
+            if tbl is None or not tbl.cells:
+                return False
+            sel = self._selected_table_cell
+            cell = (
+                next((c for c in tbl.cells if (tbl.table_id, c.row, c.col) == sel), tbl.cells[0])
+                if sel is not None
+                else tbl.cells[0]
+            )
+            rect = QRect(
+                int(ox + cell.bbox_mm.x0 * scale),
+                int(oy + cell.bbox_mm.y0 * scale),
+                max(90, int(cell.bbox_mm.width * scale)),
+                max(28, int(cell.bbox_mm.height * scale)),
+            )
+            ed = InlineTextEditOverlay(cell.text, self)
+            ed.setGeometry(rect)
+            ed.commit_requested.connect(self._on_inline_commit)
+            ed.cancel_requested.connect(self._close_inline_editor)
+            self._inline_editor = ed
+            self._inline_target = ("cell", (tbl.table_id, cell.row, cell.col))
+            ed.show()
+            ed.setFocus()
+            return True
+        return False
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton or self._drawing_page is None:
+            return
+        mx, my = self._px_to_mm(event.position())
+        for kind, eid, bbox in self._hit_index:
+            if bbox.contains_point(mx, my, margin=2.0):
+                self._selected_kind = kind
+                self._selected_id = eid
+                if kind == "text":
+                    self.element_selected.emit(kind, eid)
+                    self.begin_inline_edit_selected()
+                    return
+                if kind == "table":
+                    tbl = next((t for t in self._drawing_page.table_blocks if t.table_id == eid), None)
+                    if tbl is not None:
+                        for cell in tbl.cells:
+                            if cell.bbox_mm.contains_point(mx, my, margin=0.2):
+                                self._selected_table_cell = (eid, cell.row, cell.col)
+                                self.table_cell_selected.emit(eid, cell.row, cell.col)
+                                break
+                    self.element_selected.emit(kind, eid)
+                    self.begin_inline_edit_selected()
+                    return
+                if kind == "diagram":
+                    self.element_selected.emit(kind, eid)
+                    self.diagram_double_clicked.emit(eid)
+                    return
+                break
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._inline_editor is not None:
+            super().keyPressEvent(event)
+            return
+        if self._selected_kind and self._selected_id and event.key() in {
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+        }:
+            step = 0.25 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.5
+            dx = -step if event.key() == Qt.Key.Key_Left else (step if event.key() == Qt.Key.Key_Right else 0.0)
+            dy = -step if event.key() == Qt.Key.Key_Up else (step if event.key() == Qt.Key.Key_Down else 0.0)
+            if self._selected_kind == "text":
+                self.text_moved.emit(self._selected_id, dx, dy)
+            elif self._selected_kind == "table":
+                self.table_moved.emit(self._selected_id, dx, dy)
+            elif self._selected_kind == "diagram":
+                self.diagram_moved.emit(self._selected_id, dx, dy)
+            elif self._selected_kind == "image":
+                self.image_moved.emit(self._selected_id, dx, dy)
+            elif self._selected_kind == "separator":
+                self.separator_moved.emit(self._selected_id, dx, dy)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def build_element_context_menu(self) -> QMenu:
+        """Create right-click context menu for moving, duplicating, or deleting the selected element."""
+        menu = QMenu(self)
+        has_sel = bool(self._selected_kind and self._selected_id)
+
+        act_prev = menu.addAction("Move to Previous Page")
+        act_prev.setEnabled(has_sel and self._page_index > 0)
+        act_prev.triggered.connect(self.request_move_prev_page.emit)
+
+        act_next = menu.addAction("Move to Next Page")
+        act_next.setEnabled(has_sel)
+        act_next.triggered.connect(self.request_move_next_page.emit)
+
+        act_page = menu.addAction("Move to Page...")
+        act_page.setEnabled(has_sel)
+        act_page.triggered.connect(self.request_move_to_page.emit)
+
+        menu.addSeparator()
+
+        act_dup = menu.addAction("Duplicate")
+        act_dup.setEnabled(has_sel)
+        act_dup.triggered.connect(self.request_duplicate_element.emit)
+
+        act_del = menu.addAction("Delete")
+        act_del.setEnabled(has_sel)
+        act_del.triggered.connect(self.request_delete_element.emit)
+
+        return menu
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        if self._page is None:
+            return
+        if self._drawing_page is not None:
+            mx, my = self._px_to_mm(QPointF(event.pos()))
+            for kind, eid, bbox in self._hit_index:
+                if bbox.contains_point(mx, my, margin=2.0):
+                    if self._selected_kind != kind or self._selected_id != eid:
+                        self._selected_kind = kind
+                        self._selected_id = eid
+                        self._invalidate_pixmap_cache()
+                        self.element_selected.emit(kind, eid)
+                        self.update()
+                    break
+        menu = self.build_element_context_menu()
+        menu.exec(event.globalPos())
 
     def paintEvent(self, event) -> None:
         t0 = time.perf_counter()
@@ -973,10 +1505,15 @@ class StrokePreviewWidget(QWidget):
             self._theme_name,
             self._stroke_thickness_pct,
             self._show_pen_up,
+            self._show_margins,
+            self._show_layout_bounds,
+            self._show_rulers,
             self._active_pass_index,
             len(self._pass_plans),
             self._selected_kind,
             self._selected_id,
+            self._selected_table_cell,
+            len(self._multi_selected),
             self._drag_exclude_key,
         )
 
@@ -999,10 +1536,14 @@ class StrokePreviewWidget(QWidget):
                 theme_name=self._theme_name,
                 stroke_thickness_pct=self._stroke_thickness_pct,
                 show_pen_up=self._show_pen_up,
+                show_margins=self._show_margins,
+                show_layout_bounds=self._show_layout_bounds,
                 pass_plans=self._pass_plans,
                 active_pass_index=self._active_pass_index,
                 selected_kind="" if self._drag_exclude_key is not None else self._selected_kind,
                 selected_id="" if self._drag_exclude_key is not None else self._selected_id,
+                selected_table_cell=self._selected_table_cell,
+                multi_selected=self._multi_selected,
                 live_ghost_box=None,
                 active_guides=None,
                 show_selection_handles=(self._drag_exclude_key is None),
@@ -1080,5 +1621,17 @@ class StrokePreviewWidget(QWidget):
                 else:
                     gy = oy + pos_mm * scale
                     painter.drawLine(QPointF(paper_left, gy), QPointF(paper_right, gy))
+
+        if self._show_rulers:
+            _draw_rulers_overlay(
+                painter,
+                widget_rect=self.rect(),
+                origin_x=ox,
+                origin_y=oy,
+                scale=scale,
+                pw_mm=pw,
+                ph_mm=ph,
+                pal=pal,
+            )
 
         self._last_paint_ms = (time.perf_counter() - t0) * 1000.0

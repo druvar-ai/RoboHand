@@ -86,6 +86,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(new_act)
         file_menu.addAction(open_act)
         file_menu.addAction(save_act)
+        rec_act = QAction("&Recover Autosaved Snapshot...", self)
+        rec_act.triggered.connect(self._recover_autosave_snapshot)
+        file_menu.addAction(rec_act)
         file_menu.addSeparator()
         file_menu.addAction(exit_act)
 
@@ -383,9 +386,27 @@ class MainWindow(QMainWindow):
         self._refresh_statusbar_context()
         self._set_status(f"Saved project '{st.name}'.")
 
+    def _recover_autosave_snapshot(self) -> None:
+        pm = self.container.project_manager
+        if not pm.has_recovery_snapshot():
+            QMessageBox.information(self, "Crash Recovery", "No autosave recovery snapshot is currently stored.")
+            return
+        st = self.container.active_state
+        rec = pm.recover_autosave(
+            default_machine=st.active_machine,
+            default_machine_id=st.active_machine_id,
+        )
+        if rec is not None:
+            self.container.active_state = rec
+            self.container.editor_bridge.notify_document_changed()
+            self._refresh_statusbar_context()
+            self._pages[self._page_keys[self.stack.currentIndex()]].on_activated()
+            self._set_status("Recovered document from autosave snapshot.")
+
     def closeEvent(self, event) -> None:
         if not self.confirm_discard_unsaved("exit HandWrite Studio"):
             event.ignore()
             return
+        self.container.project_manager.clear_autosave()
         self.container.shutdown()
         super().closeEvent(event)

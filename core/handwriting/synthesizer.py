@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import random
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -830,3 +830,257 @@ class HandwritingSynthesizer:
                     )
                 )
         return clamped
+
+    def synthesize_semantic_block(
+        self,
+        text: str,
+        *,
+        origin_x_mm: float,
+        origin_y_mm: float,
+        max_width_mm: float,
+        block_kind: str = "paragraph",
+        formatting: Any | None = None,
+        profile: HandwritingProfile | None = None,
+        config: SynthesisConfig | None = None,
+        ruled_baselines_mm: list[float] | None = None,
+    ) -> tuple[list[VectorStroke], Any, dict[str, Any]]:
+        """Synthesize a single formatted semantic block incrementally in the active handwriting style.
+
+        Preserves learned glyphs, cursive connections, humanization sliders, and slant while honoring
+        bold, italic, underline, strikethrough, font size, alignment, line spacing, indent, blockquote,
+        and headings. Never replaces handwriting with computer fonts.
+        """
+        from core.diagram.diagram_models import BBox, SemanticTextFormat, compute_strokes_bbox
+
+        cfg = config or SynthesisConfig()
+        active_profile = profile or HandwritingProfile(name="Default Parametric Style")
+        fmt = (
+            formatting
+            if isinstance(formatting, SemanticTextFormat)
+            else SemanticTextFormat.model_validate(formatting or {})
+        )
+        normalized = normalize_unicode_preserve_text(text)
+        if not normalized.strip():
+            raise SynthesisError("Cannot synthesize handwriting from empty block text.")
+
+        hum = cfg.humanization
+        eff_scale_pct = (
+            hum.handwriting_scale_pct
+            if ("humanization" in cfg.model_fields_set and "handwriting_scale_pct" not in cfg.model_fields_set)
+            else cfg.handwriting_scale_pct
+        )
+        scale_factor = eff_scale_pct / 100.0
+        base_size = fmt.font_size_mm if fmt.font_size_mm is not None else cfg.writing_size_mm
+        if block_kind == "heading" or fmt.heading_level == 1:
+            base_size = base_size * 1.24 if fmt.font_size_mm is None else fmt.font_size_mm
+        elif block_kind == "subheading" or fmt.heading_level >= 2:
+            base_size = base_size * 1.12 if fmt.font_size_mm is None else fmt.font_size_mm
+        eff_writing_size = max(2.2, min(28.0, base_size * scale_factor))
+
+        indent = fmt.indent_mm + (fmt.list_level * 6.0) + (7.5 if (block_kind == "blockquote" or fmt.blockquote) else 0.0)
+        indent = min(max(0.0, indent), max(0.0, max_width_mm - 20.0))
+        x_start = origin_x_mm + indent
+        avail_w = max(16.0, max_width_mm - indent)
+        x_end = x_start + avail_w
+
+        eff_var = (
+            cfg.natural_variation
+            if ("natural_variation" in cfg.model_fields_set and "humanization" not in cfg.model_fields_set)
+            else (hum.natural_variation_pct / 100.0)
+        )
+        eff_char_spacing_scale = cfg.character_spacing_scale * (hum.letter_spacing_pct / 100.0)
+        eff_word_spacing_scale = cfg.word_spacing_scale * (hum.word_spacing_pct / 100.0)
+        features = active_profile.features
+        base_aspect = max(0.65, min(1.45, (features.aspect_ratio / 0.62) if cfg.apply_profile_style else 1.0))
+        italic_extra = 6.5 if fmt.italic else 0.0
+        base_slant = (features.slant_angle_deg if cfg.apply_profile_style else 0.0) + hum.slant_adjustment_deg + italic_extra
+        base_slant = max(-35.0, min(35.0, base_slant))
+        char_gap_extra = (features.letter_spacing_ratio - 0.14) * eff_writing_size * 0.45 if cfg.apply_profile_style else 0.0
+        word_space_mm = max(
+            eff_writing_size * 0.28,
+            eff_writing_size * (features.word_spacing_ratio if cfg.apply_profile_style else 0.55) * eff_word_spacing_scale,
+        )
+        line_slope_tan = (
+            math.tan(math.radians(features.word_alignment_slope_deg * 0.4))
+            if (cfg.apply_profile_style and cfg.paper_type != "ruled")
+            else 0.0
+        )
+        observed_conn_map = active_profile.observed_connection_map()
+
+        line_step = (
+            cfg.rule_spacing_mm
+            if cfg.paper_type == "ruled"
+            else max(4.2, cfg.line_spacing_mm * max(0.75, scale_factor) * fmt.line_spacing_scale)
+        )
+        if fmt.font_size_mm is not None and cfg.paper_type != "ruled":
+            line_step = max(line_step, eff_writing_size * 1.48 * fmt.line_spacing_scale)
+
+        rng = random.Random(cfg.seed)
+        all_strokes: list[VectorStroke] = []
+        line_bboxes: list[tuple[float, float, float]] = []
+
+        first_line_y = origin_y_mm + eff_writing_size
+        if cfg.paper_type == "ruled" and ruled_baselines_mm:
+            cands = [ry for ry in ruled_baselines_mm if ry >= origin_y_mm + eff_writing_size * 0.45]
+            if cands:
+                first_line_y = cands[0]
+
+        cursor_y = first_line_y
+        para_lines = [ln for ln in normalized.split("\n")]
+        ml_used_any = False
+
+        for para_idx, raw_line in enumerate(para_lines):
+            if not raw_line.strip():
+                cursor_y += line_step * 0.75
+                continue
+            wrapped = self._wrap_line(
+                line_text=raw_line,
+                profile=active_profile,
+                max_width_mm=avail_w,
+                writing_size_mm=eff_writing_size,
+                aspect_scale=base_aspect,
+                char_spacing_scale=eff_char_spacing_scale,
+                char_gap_extra=char_gap_extra,
+                word_space_mm=word_space_mm,
+            )
+            for tokens in wrapped:
+                chunks: list[tuple[str, str]] = []
+                cur_w_chars: list[str] = []
+                for tk in tokens:
+                    if tk in {" ", "\t"}:
+                        if cur_w_chars:
+                            chunks.append(("word", "".join(cur_w_chars)))
+                            cur_w_chars.clear()
+                        chunks.append(("space", tk))
+                    else:
+                        cur_w_chars.append(tk)
+                if cur_w_chars:
+                    chunks.append(("word", "".join(cur_w_chars)))
+
+                line_strokes: list[VectorStroke] = []
+                cx = x_start
+                wave_phase = rng.uniform(0.0, math.tau)
+                for ckind, cval in chunks:
+                    if ckind == "space":
+                        adv_sp = word_space_mm * (3.0 if cval == "\t" else 1.0)
+                        adv_sp *= rng.uniform(max(0.75, 1.0 - eff_var * 0.12), min(1.25, 1.0 + eff_var * 0.12))
+                        cx += adv_sp
+                        continue
+                    wres = self._synthesize_word(
+                        word=cval,
+                        active_profile=active_profile,
+                        observed_conn_map=observed_conn_map,
+                        cfg=cfg,
+                        hum=hum,
+                        rng=rng,
+                        cursor_x=cx,
+                        cursor_y=cursor_y,
+                        x_min=x_start,
+                        y_min=origin_y_mm,
+                        x_max=x_end,
+                        y_max=origin_y_mm + 2000.0,
+                        eff_writing_size=eff_writing_size,
+                        eff_var=eff_var,
+                        eff_char_spacing_scale=eff_char_spacing_scale,
+                        base_aspect=base_aspect,
+                        base_slant=base_slant,
+                        char_gap_extra=char_gap_extra,
+                        line_slope_tan=line_slope_tan,
+                        wave_phase=wave_phase,
+                    )
+                    line_strokes.extend(wres["strokes"])
+                    cx = max(cx + eff_writing_size * 0.2, float(wres["end_x"]))
+                    ml_used_any = ml_used_any or bool(wres.get("ml_used", False))
+
+                # Horizontal alignment adjustment for this line
+                if line_strokes and fmt.alignment in {"center", "right"}:
+                    lx0 = min(p.x for s in line_strokes for p in s.points)
+                    lx1 = max(p.x for s in line_strokes for p in s.points)
+                    lw = lx1 - lx0
+                    shift_x = ((avail_w - lw) * 0.5) if fmt.alignment == "center" else max(0.0, avail_w - lw)
+                    if abs(shift_x) > 0.05:
+                        line_strokes = [
+                            s.model_copy(
+                                update={"points": [Point2D(x=p.x + shift_x, y=p.y) for p in s.points]}
+                            )
+                            for s in line_strokes
+                        ]
+                        cx += shift_x
+                        line_x0 = lx0 + shift_x
+                    else:
+                        line_x0 = lx0
+                    line_x1 = max(p.x for s in line_strokes for p in s.points)
+                elif line_strokes:
+                    line_x0 = min(p.x for s in line_strokes for p in s.points)
+                    line_x1 = max(p.x for s in line_strokes for p in s.points)
+                else:
+                    line_x0, line_x1 = x_start, cx
+
+                if line_strokes:
+                    all_strokes.extend(line_strokes)
+                    if fmt.bold:
+                        for s in line_strokes:
+                            all_strokes.append(
+                                s.model_copy(
+                                    update={"points": [Point2D(x=p.x + 0.14, y=p.y + 0.06) for p in s.points]}
+                                )
+                            )
+                    if fmt.underline:
+                        uy = cursor_y + eff_writing_size * 0.24
+                        all_strokes.append(
+                            VectorStroke(
+                                points=[Point2D(x=line_x0, y=uy), Point2D(x=line_x1, y=uy + rng.uniform(-0.1, 0.1))],
+                                is_pen_down=True,
+                                is_inferred=True,
+                                source="synthesized",
+                            )
+                        )
+                    if fmt.strikethrough:
+                        sy = cursor_y - eff_writing_size * 0.34
+                        all_strokes.append(
+                            VectorStroke(
+                                points=[Point2D(x=line_x0, y=sy), Point2D(x=line_x1, y=sy)],
+                                is_pen_down=True,
+                                is_inferred=True,
+                                source="synthesized",
+                            )
+                        )
+                    line_bboxes.append((line_x0, line_x1, cursor_y))
+
+                # Step vertically cleanly (aligning to ruled lines if ruled)
+                if cfg.paper_type == "ruled" and ruled_baselines_mm:
+                    next_rules = [ry for ry in ruled_baselines_mm if ry > cursor_y + 0.5]
+                    cursor_y = next_rules[0] if next_rules else (cursor_y + line_step)
+                else:
+                    cursor_y += line_step
+
+        if (block_kind == "blockquote" or fmt.blockquote) and line_bboxes:
+            bar_x = origin_x_mm + max(2.0, indent - 3.5)
+            by0 = max(origin_y_mm, line_bboxes[0][2] - eff_writing_size)
+            by1 = line_bboxes[-1][2] + eff_writing_size * 0.25
+            all_strokes.insert(
+                0,
+                VectorStroke(
+                    points=[Point2D(x=bar_x, y=by0), Point2D(x=bar_x, y=by1)],
+                    is_pen_down=True,
+                    is_inferred=True,
+                    source="synthesized",
+                ),
+            )
+
+        fallback_box = BBox(
+            x0=origin_x_mm,
+            y0=origin_y_mm,
+            x1=origin_x_mm + max(20.0, avail_w * 0.4),
+            y1=max(origin_y_mm + eff_writing_size * 1.2, cursor_y),
+        )
+        tight_box = compute_strokes_bbox(all_strokes, fallback=fallback_box)
+        return (
+            all_strokes,
+            tight_box,
+            {
+                "ml_used": ml_used_any,
+                "eff_writing_size": eff_writing_size,
+                "line_count": len(line_bboxes),
+            },
+        )

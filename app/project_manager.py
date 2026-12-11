@@ -11,6 +11,7 @@ from typing import Any
 
 from core.diagram.diagram_models import DetectedDiagram, DrawingDocument
 from core.document.models import ExtractedDocument
+from core.document.semantic_document import SemanticDocument, build_semantic_document
 from core.exceptions import ProjectError
 from core.gcode.models import GCodeGenerationConfig, GeneratedGCode
 from core.geometry.strokes import DocumentTrajectories
@@ -40,6 +41,7 @@ class ActiveProjectState:
     detected_diagrams: list[DetectedDiagram] = field(default_factory=list)
     selected_diagram_id: str | None = None
     drawing_document: DrawingDocument | None = None
+    semantic_document: SemanticDocument | None = None
     source_sample_path: str | None = None
     cleaned_sample_path: str | None = None
 
@@ -157,6 +159,18 @@ class ProjectManager:
                 pdir / "drawing_document.json",
                 state.drawing_document.model_dump_json(indent=2),
             )
+            state.semantic_document = build_semantic_document(
+                state.drawing_document,
+                title=state.document_title or state.name,
+                profile_id=state.active_profile_id,
+                page_config=state.page_config,
+                detected_diagrams=state.detected_diagrams,
+            )
+        if state.semantic_document is not None:
+            atomic_write_text(
+                pdir / "semantic_document.json",
+                state.semantic_document.model_dump_json(indent=2),
+            )
 
         manifest: dict[str, Any] = {
             "project_id": state.project_id,
@@ -196,8 +210,182 @@ class ProjectManager:
             page_config=manifest["page_config"],
         )
         state.dirty = False
+        self.clear_autosave()
         logger.info("Saved project '%s' (id=%d)", state.name, state.project_id)
         return manifest_path
+
+    def save_as_project(
+        self,
+        state: ActiveProjectState,
+        new_name: str,
+        description: str = "",
+    ) -> ActiveProjectState:
+        """Clone current active workspace state into a brand-new saved project directory and DB record."""
+        clean_name = new_name.strip()
+        if not clean_name:
+            raise ProjectError("New project name cannot be empty.")
+        created = self.create_project(
+            clean_name,
+            description=description or state.description,
+            active_machine=state.active_machine,
+            active_machine_id=state.active_machine_id,
+        )
+        state.project_id = created.project_id
+        state.name = created.name
+        state.project_dir = created.project_dir
+        if description:
+            state.description = description
+        state.document_title = clean_name
+        self.save_project(state)
+        return state
+
+    @property
+    def autosave_file_path(self) -> Path:
+        return self.projects_root / ".autosave" / "recovery_state.json"
+
+    def write_autosave(self, state: ActiveProjectState) -> Path | None:
+        """Persist crash-safe autosave snapshot of active document, semantic tree, and settings."""
+        if state.drawing_document is None and not state.document_text.strip():
+            return None
+        if state.drawing_document is not None and state.semantic_document is None:
+            state.semantic_document = build_semantic_document(
+                state.drawing_document,
+                title=state.document_title or state.name,
+                profile_id=state.active_profile_id,
+                page_config=state.page_config,
+                detected_diagrams=state.detected_diagrams,
+            )
+        payload: dict[str, Any] = {
+            "version": 1,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "project_id": state.project_id,
+            "name": state.name,
+            "description": state.description,
+            "document_title": state.document_title,
+            "document_text": state.document_text,
+            "active_profile_id": state.active_profile_id,
+            "active_machine_id": state.active_machine_id,
+            "page_config": state.page_config.model_dump(mode="json"),
+            "synthesis_config": state.synthesis_config.model_dump(mode="json"),
+            "gcode_config": state.gcode_config.model_dump(mode="json"),
+            "drawing_document": state.drawing_document.model_dump(mode="json") if state.drawing_document else None,
+            "semantic_document": state.semantic_document.model_dump(mode="json") if state.semantic_document else None,
+            "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
+            "selected_page_index": int(state.selected_page_index),
+            "selected_element_kind": str(state.selected_element_kind),
+            "selected_element_id": str(state.selected_element_id),
+            "gcode_outdated": bool(state.gcode_outdated),
+            "gcode_outdated_reason": str(state.gcode_outdated_reason),
+        }
+        target = self.autosave_file_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, json.dumps(payload))
+        return target
+
+    def has_recovery_snapshot(self) -> bool:
+        return self.autosave_file_path.exists()
+
+    def clear_autosave(self) -> None:
+        try:
+            if self.autosave_file_path.exists():
+                self.autosave_file_path.unlink()
+        except Exception:
+            pass
+
+    def recover_autosave(
+        self,
+        *,
+        default_machine: MachineProfile | None = None,
+        default_machine_id: int | None = None,
+    ) -> ActiveProjectState | None:
+        """Restore crash-recovery snapshot into an ActiveProjectState preserving edits & semantic content."""
+        path = self.autosave_file_path
+        if not path.exists():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        drawing_doc = (
+            DrawingDocument.model_validate(raw["drawing_document"])
+            if raw.get("drawing_document")
+            else None
+        )
+        sem_doc = (
+            SemanticDocument.model_validate(raw["semantic_document"])
+            if raw.get("semantic_document")
+            else None
+        )
+        detected = [DetectedDiagram.model_validate(d) for d in raw.get("detected_diagrams", [])]
+        synth_cfg = (
+            SynthesisConfig.model_validate(raw["synthesis_config"])
+            if raw.get("synthesis_config")
+            else SynthesisConfig()
+        )
+        page_cfg = (
+            PageConfig.model_validate(raw["page_config"])
+            if raw.get("page_config")
+            else PageConfig()
+        )
+        gcode_cfg = (
+            GCodeGenerationConfig.model_validate(raw["gcode_config"])
+            if raw.get("gcode_config")
+            else GCodeGenerationConfig()
+        )
+        pid = raw.get("project_id")
+        pdir: Path | None = None
+        if pid is not None:
+            prec = self.repo.get_project(int(pid))
+            if prec and Path(prec.project_dir).exists():
+                pdir = Path(prec.project_dir).resolve()
+
+        profile_id = raw.get("active_profile_id")
+        profile = None
+        if profile_id is not None:
+            pr = self.repo.get_handwriting_profile(int(profile_id))
+            if pr and Path(pr.profile_json_path).exists():
+                profile = HandwritingProfile.load_json(Path(pr.profile_json_path))
+
+        machine_id = raw.get("active_machine_id") or default_machine_id
+        machine = default_machine
+        if machine_id is not None:
+            for mrec in self.repo.list_machine_profiles():
+                if mrec.id == int(machine_id):
+                    machine = MachineProfile.model_validate_json(mrec.config_json)
+                    break
+
+        trajectories = drawing_doc.to_document_trajectories() if drawing_doc else None
+        if drawing_doc is not None and sem_doc is None:
+            sem_doc = build_semantic_document(
+                drawing_doc,
+                title=raw.get("document_title", "Recovered Document"),
+                profile_id=profile_id,
+                page_config=page_cfg,
+                detected_diagrams=detected,
+            )
+
+        return ActiveProjectState(
+            project_id=pid,
+            name=str(raw.get("name", "Recovered Workspace")),
+            description=str(raw.get("description", "")),
+            project_dir=pdir,
+            document_title=str(raw.get("document_title", "Recovered Document")),
+            document_text=str(raw.get("document_text", "")),
+            detected_diagrams=detected,
+            drawing_document=drawing_doc,
+            semantic_document=sem_doc,
+            active_profile_id=profile_id,
+            active_profile=profile,
+            active_machine_id=machine_id,
+            active_machine=machine,
+            synthesis_config=synth_cfg,
+            page_config=page_cfg,
+            gcode_config=gcode_cfg,
+            trajectories=trajectories,
+            selected_page_index=int(raw.get("selected_page_index", 0) or 0),
+            selected_element_kind=str(raw.get("selected_element_kind", "") or ""),
+            selected_element_id=str(raw.get("selected_element_id", "") or ""),
+            gcode_outdated=bool(raw.get("gcode_outdated", True)),
+            gcode_outdated_reason=str(raw.get("gcode_outdated_reason", "Recovered from autosave snapshot.")),
+            dirty=True,
+        )
 
     def open_project(self, project_id: int) -> ActiveProjectState:
         rec: ProjectRecord | None = self.repo.get_project(project_id)
@@ -280,12 +468,28 @@ class ProjectManager:
                     machine = MachineProfile.model_validate_json(mrec.config_json)
                     break
 
+        sem_doc: SemanticDocument | None = None
+        sd_path = pdir / "semantic_document.json"
+        if sd_path.exists():
+            try:
+                sem_doc = SemanticDocument.model_validate_json(sd_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Failed loading semantic_document.json: %s", exc)
+
         if drawing_doc is not None and trajectories is None:
             trajectories = drawing_doc.to_document_trajectories()
         elif drawing_doc is None and trajectories is not None:
             drawing_doc = DrawingDocument.from_document_trajectories(
                 trajectories,
                 draw_ruled_lines=page_cfg.draw_ruled_lines,
+            )
+        if drawing_doc is not None and sem_doc is None:
+            sem_doc = build_semantic_document(
+                drawing_doc,
+                title=manifest.get("document_title", rec.name),
+                profile_id=profile_id,
+                page_config=page_cfg,
+                detected_diagrams=detected_diagrams,
             )
 
         return ActiveProjectState(
@@ -298,6 +502,7 @@ class ProjectManager:
             extracted_document=extracted_doc,
             detected_diagrams=detected_diagrams,
             drawing_document=drawing_doc,
+            semantic_document=sem_doc,
             source_sample_path=manifest.get("source_sample_path"),
             cleaned_sample_path=manifest.get("cleaned_sample_path"),
             active_profile_id=profile_id,

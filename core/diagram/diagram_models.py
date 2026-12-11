@@ -83,6 +83,8 @@ class DiagramShape(BaseModel):
     corner_radius_ratio: float = Field(default=0.14, ge=0.0, le=0.5)
     is_container: bool = False
     parent_id: str | None = None
+    group_id: str | None = None
+    stroke_width_mm: float = Field(default=0.5, ge=0.15, le=4.0)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     deleted: bool = False
 
@@ -98,6 +100,8 @@ class DiagramConnector(BaseModel):
     source_shape_id: str | None = None
     target_shape_id: str | None = None
     label: str = ""
+    group_id: str | None = None
+    stroke_width_mm: float = Field(default=0.5, ge=0.15, le=4.0)
     confidence: float = Field(default=0.75, ge=0.0, le=1.0)
     deleted: bool = False
 
@@ -110,6 +114,7 @@ class DiagramLabel(BaseModel):
     bbox: BBox  # Normalized 0..1 within diagram
     shape_id: str | None = None
     connector_id: str | None = None
+    group_id: str | None = None
     is_caption: bool = False
     confidence: float = Field(default=0.7, ge=0.0, le=1.0)
     source: Literal["pdf_text", "ocr", "manual", "manual_placeholder"] = "ocr"
@@ -285,14 +290,48 @@ def scale_strokes(
     ]
 
 
+TextBlockKind = Literal[
+    "paragraph",
+    "heading",
+    "subheading",
+    "numbered_list",
+    "bulleted_list",
+    "nested_list",
+    "indented",
+    "blockquote",
+]
+
+
+class SemanticTextFormat(BaseModel):
+    """Word-style rich semantic formatting mapped faithfully to handwriting strokes."""
+
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+    strikethrough: bool = False
+    font_size_mm: float | None = Field(default=None, ge=2.0, le=30.0)
+    alignment: Literal["left", "center", "right", "justify"] = "left"
+    line_spacing_scale: float = Field(default=1.0, ge=0.6, le=3.0)
+    paragraph_spacing_mm: float | None = Field(default=None, ge=0.0, le=30.0)
+    indent_mm: float = Field(default=0.0, ge=0.0, le=80.0)
+    list_level: int = Field(default=0, ge=0, le=4)
+    heading_level: int = Field(default=0, ge=0, le=3)
+    blockquote: bool = False
+    text_color: str = ""
+    style_profile_id: int | None = None
+
+
 class DrawingTextBlock(BaseModel):
-    """Text block placed in page millimeter coordinates."""
+    """Text block placed in page millimeter coordinates with authoritative semantic attributes."""
 
     id: str = Field(default_factory=lambda: f"tb_{uuid.uuid4().hex[:10]}")
-    block_kind: Literal["paragraph", "numbered_list", "heading"] = "paragraph"
+    block_kind: TextBlockKind = "paragraph"
     text: str
     bbox_mm: BBox
     strokes: list[VectorStroke] = Field(default_factory=list)
+    formatting: SemanticTextFormat = Field(default_factory=SemanticTextFormat)
+    page_break_before: bool = False
+    column_index: int = Field(default=0, ge=0, le=2)
 
     def translated(self, dx_mm: float, dy_mm: float) -> "DrawingTextBlock":
         """Return a new DrawingTextBlock with all vector strokes and bbox shifted by (dx_mm, dy_mm)."""
@@ -319,6 +358,8 @@ class DrawingDiagramBlock(BaseModel):
     connector_strokes: list[VectorStroke] = Field(default_factory=list)
     label_strokes: list[VectorStroke] = Field(default_factory=list)
     library_asset_id: str | None = None
+    rotation_deg: float = 0.0
+    stroke_thickness_mm: float = Field(default=0.5, ge=0.15, le=4.0)
 
     def all_strokes(self) -> list[VectorStroke]:
         return [*self.shape_strokes, *self.connector_strokes, *self.label_strokes]
@@ -385,6 +426,7 @@ class DrawingTableBlock(BaseModel):
     row_heights_mm: list[float] = Field(default_factory=list)
     cell_padding_mm: float = Field(default=1.8, ge=0.4, le=8.0)
     border_style: Literal["outline_hand_drawn", "outline_precise"] = "outline_hand_drawn"
+    border_thickness_mm: float = Field(default=0.5, ge=0.15, le=4.0)
     geometry_locked: bool = False
     cells: list[DrawingTableCell] = Field(default_factory=list)
     border_strokes: list[VectorStroke] = Field(default_factory=list)
@@ -433,8 +475,81 @@ class ReservedBlankRegion(BaseModel):
     reason: str = "Excluded diagram (space reserved)"
 
 
+class DrawingSeparatorBlock(BaseModel):
+    """Horizontal divider line element placed in page millimeter coordinates."""
+
+    id: str = Field(default_factory=lambda: f"sep_{uuid.uuid4().hex[:8]}")
+    bbox_mm: BBox
+    thickness_mm: float = Field(default=0.6, ge=0.2, le=4.0)
+    stroke: VectorStroke
+
+    def translated(self, dx_mm: float, dy_mm: float) -> "DrawingSeparatorBlock":
+        new_stroke = translate_strokes([self.stroke], dx_mm, dy_mm)[0]
+        return self.model_copy(
+            update={
+                "bbox_mm": BBox(
+                    x0=self.bbox_mm.x0 + dx_mm,
+                    y0=self.bbox_mm.y0 + dy_mm,
+                    x1=self.bbox_mm.x1 + dx_mm,
+                    y1=self.bbox_mm.y1 + dy_mm,
+                ),
+                "stroke": new_stroke,
+            }
+        )
+
+
+class DrawingImageBlock(BaseModel):
+    """Embedded/linked image block preserved separately from handwriting text, with optional vector tracing."""
+
+    image_id: str = Field(default_factory=lambda: f"img_{uuid.uuid4().hex[:8]}")
+    image_path: str = ""
+    image_b64: str = ""
+    caption: str = ""
+    bbox_mm: BBox
+    crop_box: BBox = Field(default_factory=lambda: BBox(x0=0.0, y0=0.0, x1=1.0, y1=1.0))
+    rotation_deg: float = Field(default=0.0, ge=-360.0, le=360.0)
+    maintain_aspect_ratio: bool = True
+    aspect_ratio: float = Field(default=1.333, gt=0.05, le=20.0)
+    trace_enabled: bool = False
+    traced_strokes: list[VectorStroke] = Field(default_factory=list)
+
+    def get_image_bytes(self) -> bytes:
+        return base64.b64decode(self.image_b64) if self.image_b64 else b""
+
+    def set_image_bytes(self, raw_bytes: bytes) -> None:
+        self.image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+    def translated(self, dx_mm: float, dy_mm: float) -> "DrawingImageBlock":
+        return self.model_copy(
+            update={
+                "bbox_mm": BBox(
+                    x0=self.bbox_mm.x0 + dx_mm,
+                    y0=self.bbox_mm.y0 + dy_mm,
+                    x1=self.bbox_mm.x1 + dx_mm,
+                    y1=self.bbox_mm.y1 + dy_mm,
+                ),
+                "traced_strokes": translate_strokes(self.traced_strokes, dx_mm, dy_mm),
+            }
+        )
+
+    def resized(self, new_w_mm: float, new_h_mm: float | None = None) -> "DrawingImageBlock":
+        old_w = max(1e-3, self.bbox_mm.width)
+        old_h = max(1e-3, self.bbox_mm.height)
+        w = max(8.0, new_w_mm)
+        h = (w / max(0.05, self.aspect_ratio)) if (new_h_mm is None or self.maintain_aspect_ratio) else max(8.0, new_h_mm)
+        sx = w / old_w
+        sy = h / old_h
+        ox, oy = self.bbox_mm.x0, self.bbox_mm.y0
+        return self.model_copy(
+            update={
+                "bbox_mm": BBox(x0=ox, y0=oy, x1=ox + w, y1=oy + h),
+                "traced_strokes": scale_strokes(self.traced_strokes, ox, oy, sx, sy),
+            }
+        )
+
+
 class DrawingPage(BaseModel):
-    """Unified page model containing handwriting, diagrams, and reserved blank regions."""
+    """Unified page model containing handwriting, tables, diagrams, images, separators, and reserved blank regions."""
 
     page_index: int = Field(ge=0)
     width_mm: float = Field(gt=0.0)
@@ -446,12 +561,16 @@ class DrawingPage(BaseModel):
     text_blocks: list[DrawingTextBlock] = Field(default_factory=list)
     table_blocks: list[DrawingTableBlock] = Field(default_factory=list)
     diagram_blocks: list[DrawingDiagramBlock] = Field(default_factory=list)
+    image_blocks: list[DrawingImageBlock] = Field(default_factory=list)
+    separator_blocks: list[DrawingSeparatorBlock] = Field(default_factory=list)
     reserved_regions: list[ReservedBlankRegion] = Field(default_factory=list)
     handwriting_strokes: list[VectorStroke] = Field(default_factory=list)
     diagram_strokes: list[VectorStroke] = Field(default_factory=list)
     ruled_baselines_mm: list[float] = Field(default_factory=list)
     paper_type: Literal["ruled", "unruled"] = "unruled"
     draw_ruled_lines: bool = False
+    columns: int = Field(default=1, ge=1, le=3)
+    page_break_before: bool = False
     text_content: str = ""
 
     def all_strokes(self) -> list[VectorStroke]:
@@ -479,9 +598,16 @@ class DrawingPage(BaseModel):
                 )
         for db in self.diagram_blocks:
             diag_list.extend(db.all_strokes())
+        for sep in self.separator_blocks:
+            diag_list.append(sep.stroke)
+        for img in self.image_blocks:
+            if img.trace_enabled and img.traced_strokes:
+                diag_list.extend(img.traced_strokes)
         self.diagram_strokes = diag_list
         if self.text_blocks:
             self.text_content = "\n".join(tb.text for tb in self.text_blocks if tb.text.strip())
+        else:
+            self.text_content = ""
 
 
 class DrawingDocument(BaseModel):

@@ -35,27 +35,30 @@ def _wrap_text_to_width_mm(
     profile: HandwritingProfile,
     char_spacing_scale: float,
 ) -> list[str]:
-    clean = " ".join(text.split())
-    if not clean:
-        return []
-    words = clean.split(" ")
+    raw_lines = text.splitlines() if "\n" in text else [text]
     space_w = font_h_mm * 0.42
     lines: list[str] = []
-    cur_words: list[str] = []
-    cur_w = 0.0
 
-    for word in words:
-        ww = _measure_word_advance(word, profile, char_spacing_scale) * font_h_mm
-        add_w = ww if not cur_words else (space_w + ww)
-        if cur_words and (cur_w + add_w) > max_width_mm:
+    for raw in raw_lines:
+        clean = " ".join(raw.split())
+        if not clean:
+            continue
+        words = clean.split(" ")
+        cur_words: list[str] = []
+        cur_w = 0.0
+
+        for word in words:
+            ww = _measure_word_advance(word, profile, char_spacing_scale) * font_h_mm
+            add_w = ww if not cur_words else (space_w + ww)
+            if cur_words and (cur_w + add_w) > max_width_mm:
+                lines.append(" ".join(cur_words))
+                cur_words = [word]
+                cur_w = ww
+            else:
+                cur_words.append(word)
+                cur_w += add_w
+        if cur_words:
             lines.append(" ".join(cur_words))
-            cur_words = [word]
-            cur_w = ww
-        else:
-            cur_words.append(word)
-            cur_w += add_w
-    if cur_words:
-        lines.append(" ".join(cur_words))
     return lines
 
 
@@ -323,7 +326,7 @@ class TableSynthesizer:
         rng: random.Random,
         is_header: bool,
     ) -> list[VectorStroke]:
-        clean = " ".join(text.split())
+        clean = text.strip()
         if not clean:
             return []
 
@@ -403,3 +406,129 @@ class TableSynthesizer:
                 cursor_x += tpl.advance_width * letter_scale * font_h
 
         return out_strokes
+
+    def rebuild_single_cell_handwriting(
+        self,
+        table: DrawingTableBlock,
+        *,
+        row: int,
+        col: int,
+        new_text: str,
+        profile: HandwritingProfile,
+        config: SynthesisConfig,
+    ) -> DrawingTableBlock:
+        """Incrementally regenerate handwriting strokes for ONE cell without altering borders or sibling cells."""
+        rng = random.Random(config.seed + 71 + row * 17 + col)
+        new_cells: list[DrawingTableCell] = []
+        target_found = False
+        for cell in table.cells:
+            if cell.row == row and cell.col == col:
+                target_found = True
+                pad = max(0.8, cell.padding_mm or table.cell_padding_mm)
+                strokes = self._synthesize_cell_handwriting(
+                    text=new_text,
+                    cell_box=cell.bbox_mm,
+                    padding_mm=pad,
+                    alignment=cell.alignment,
+                    offset_x_mm=cell.offset_x_mm,
+                    offset_y_mm=cell.offset_y_mm,
+                    profile=profile,
+                    config=config,
+                    rng=rng,
+                    is_header=cell.is_header,
+                )
+                new_cells.append(cell.model_copy(update={"text": new_text, "strokes": strokes}))
+            else:
+                new_cells.append(cell)
+        if not target_found:
+            return table
+        return table.model_copy(update={"cells": new_cells})
+
+    def merge_cells(
+        self,
+        table: DrawingTableBlock,
+        *,
+        r0: int,
+        c0: int,
+        r1: int,
+        c1: int,
+        profile: HandwritingProfile,
+        config: SynthesisConfig,
+    ) -> DrawingTableBlock:
+        """Merge rectangular cell range [r0..r1, c0..c1] into one spanned cell and rebuild borders & strokes."""
+        r_lo, r_hi = max(0, min(r0, r1)), min(table.rows_count - 1, max(r0, r1))
+        c_lo, c_hi = max(0, min(c0, c1)), min(table.cols_count - 1, max(c0, c1))
+        if r_lo == r_hi and c_lo == c_hi:
+            return table
+
+        merged_texts: list[str] = []
+        remaining: list[DrawingTableCell] = []
+        anchor_cell: DrawingTableCell | None = None
+        for cell in table.cells:
+            in_range = (
+                r_lo <= cell.row <= r_hi
+                and c_lo <= cell.col <= c_hi
+            )
+            if in_range:
+                if cell.text.strip():
+                    merged_texts.append(cell.text.strip())
+                if cell.row == r_lo and cell.col == c_lo:
+                    anchor_cell = cell
+            else:
+                remaining.append(cell)
+
+        if anchor_cell is None:
+            ox, oy = table.bbox_mm.x0, table.bbox_mm.y0
+            anchor_cell = DrawingTableCell(
+                row=r_lo,
+                col=c_lo,
+                bbox_mm=BBox(x0=ox, y0=oy, x1=ox + 20.0, y1=oy + 8.0),
+                padding_mm=table.cell_padding_mm,
+            )
+
+        merged_cell = anchor_cell.model_copy(
+            update={
+                "row": r_lo,
+                "col": c_lo,
+                "row_span": (r_hi - r_lo) + 1,
+                "col_span": (c_hi - c_lo) + 1,
+                "text": " ".join(merged_texts),
+            }
+        )
+        remaining.append(merged_cell)
+        updated = table.model_copy(update={"cells": remaining})
+        return self.rebuild_table_geometry_and_strokes(updated, profile=profile, config=config)
+
+    def split_cell(
+        self,
+        table: DrawingTableBlock,
+        *,
+        row: int,
+        col: int,
+        profile: HandwritingProfile,
+        config: SynthesisConfig,
+    ) -> DrawingTableBlock:
+        """Split a merged cell at (row, col) back into 1x1 grid cells preserving anchor text."""
+        target = next((c for c in table.cells if c.row == row and c.col == col), None)
+        if target is None or (target.row_span <= 1 and target.col_span <= 1):
+            return table
+
+        new_cells: list[DrawingTableCell] = [c for c in table.cells if not (c.row == row and c.col == col)]
+        for rr in range(target.row, min(table.rows_count, target.row + target.row_span)):
+            for cc in range(target.col, min(table.cols_count, target.col + target.col_span)):
+                txt = target.text if (rr == target.row and cc == target.col) else ""
+                new_cells.append(
+                    DrawingTableCell(
+                        row=rr,
+                        col=cc,
+                        row_span=1,
+                        col_span=1,
+                        bbox_mm=target.bbox_mm.model_copy(),
+                        text=txt,
+                        alignment=target.alignment,
+                        is_header=target.is_header and rr == target.row,
+                        padding_mm=target.padding_mm,
+                    )
+                )
+        updated = table.model_copy(update={"cells": new_cells})
+        return self.rebuild_table_geometry_and_strokes(updated, profile=profile, config=config)

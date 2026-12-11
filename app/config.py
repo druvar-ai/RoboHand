@@ -46,6 +46,10 @@ class AppConfig(BaseModel):
     tesseract_cmd: str | None = None
     enable_ml_refinement: bool = True
 
+    # Editor autosave & crash recovery
+    autosave_enabled: bool = True
+    autosave_interval_sec: int = Field(default=30, ge=5, le=600)
+
     # Directory overrides (relative to workspace_root by default)
     projects_dir_name: str = "projects"
     profiles_dir_name: str = "profiles"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -12,12 +13,17 @@ from core.diagram.diagram_models import (
     DetectedDiagram,
     DrawingDiagramBlock,
     DrawingDocument,
+    DrawingImageBlock,
     DrawingPage,
+    DrawingSeparatorBlock,
     DrawingTableBlock,
     DrawingTableCell,
     DrawingTextBlock,
+    ReservedBlankRegion,
     compute_strokes_bbox,
+    scale_strokes,
 )
+from core.document.semantic_document import build_semantic_document
 from core.handwriting.profile import HandwritingProfile
 from core.handwriting.synthesizer import HandwritingSynthesizer, SynthesisConfig
 from core.handwriting.table_synthesizer import TableSynthesizer
@@ -39,6 +45,8 @@ class DocumentEditResult:
     message: str = ""
     warnings: list[str] = field(default_factory=list)
     new_page_index: int | None = None
+    overflow_code: str = ""  # "" | "NO_ROOM_ON_PAGE" | "ELEMENT_TOO_LARGE"
+    can_shrink: bool = False
 
 
 def ensure_drawing_document(state: "ActiveProjectState") -> DrawingDocument | None:
@@ -91,6 +99,13 @@ def _restore_snapshot(state: "ActiveProjectState", snap: dict[str, Any]) -> None
     state.selected_element_kind = str(snap.get("selected_element_kind", ""))
     state.selected_element_id = str(snap.get("selected_element_id", ""))
     state.trajectories = doc.to_document_trajectories()
+    state.semantic_document = build_semantic_document(
+        doc,
+        title=state.document_title or state.name,
+        profile_id=state.active_profile_id,
+        page_config=state.page_config,
+        detected_diagrams=state.detected_diagrams,
+    )
     state.dirty = True
     state.mark_gcode_outdated("Document geometry changed (Undo/Redo).")
 
@@ -102,6 +117,39 @@ def _push_undo(state: "ActiveProjectState") -> None:
         if len(state.editor_undo_stack) > MAX_UNDO_HISTORY:
             state.editor_undo_stack = state.editor_undo_stack[-MAX_UNDO_HISTORY:]
         state.editor_redo_stack.clear()
+
+
+def _sync_state_after_edit(
+    state: "ActiveProjectState",
+    doc: DrawingDocument,
+    *,
+    page_index: int,
+    kind: str,
+    element_id: str,
+    reason: str,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Shared authoritative commit finalizing trajectories, semantic tree, dirty state, and G-code lockout."""
+    state.selected_page_index = min(max(0, page_index), max(0, len(doc.pages) - 1))
+    state.selected_element_kind = kind
+    state.selected_element_id = element_id
+    state.trajectories = doc.to_document_trajectories()
+    state.semantic_document = build_semantic_document(
+        doc,
+        title=state.document_title or state.name,
+        profile_id=state.active_profile_id,
+        page_config=state.page_config,
+        detected_diagrams=state.detected_diagrams,
+    )
+    state.dirty = True
+    state.mark_gcode_outdated(reason)
+    warnings = _recompute_post_edit_warnings(state, state.selected_page_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=reason,
+        warnings=warnings,
+        new_page_index=state.selected_page_index,
+    )
 
 
 def detect_page_overlaps(pg: DrawingPage, tolerance_mm: float = 0.5) -> list[str]:
@@ -332,23 +380,34 @@ def _find_non_overlapping_slot(
     h_mm: float,
     preferred_x: float | None,
     preferred_y: float | None,
+    *,
+    align_to_ruled: bool = False,
+    allow_minor_margin_overhang: bool = False,
 ) -> tuple[float, float] | None:
     """Return valid (x0, y0) inside dest_page printable area that does not collide, or None."""
     x_min, y_min, x_max, y_max = _page_printable_bounds(dest_page)
     usable_w = x_max - x_min
     usable_h = y_max - y_min
-    if w_mm > usable_w + 0.01 or h_mm > usable_h + 0.01:
+    max_right = (
+        min(dest_page.width_mm - 2.0, x_max + 3.5)
+        if allow_minor_margin_overhang
+        else x_max
+    )
+    eff_max_w = max_right - x_min
+    if w_mm > eff_max_w + 0.01 or h_mm > usable_h + 0.01:
         return None
 
     occupied: list[BBox] = [
         *[tb.bbox_mm for tb in dest_page.text_blocks],
         *[tbl.bbox_mm for tbl in getattr(dest_page, "table_blocks", [])],
         *[db.bbox_mm for db in dest_page.diagram_blocks],
+        *[im.bbox_mm for im in getattr(dest_page, "image_blocks", [])],
+        *[sp.bbox_mm for sp in getattr(dest_page, "separator_blocks", [])],
         *[res.bbox_mm for res in dest_page.reserved_regions],
     ]
 
     def _free_at(cx: float, cy: float) -> bool:
-        if cx < x_min - 0.01 or cy < y_min - 0.01 or cx + w_mm > x_max + 0.01 or cy + h_mm > y_max + 0.01:
+        if cx < x_min - 0.01 or cy < y_min - 0.01 or cx + w_mm > max_right + 0.01 or cy + h_mm > y_max + 0.01:
             return False
         cand = BBox(x0=cx, y0=cy, x1=cx + w_mm, y1=cy + h_mm)
         for box in occupied:
@@ -359,12 +418,21 @@ def _find_non_overlapping_slot(
     centered_x = x_min + max(0.0, (usable_w - w_mm) * 0.5)
     cand_xs: list[float] = []
     if preferred_x is not None:
-        cand_xs.append(max(x_min, min(x_max - w_mm, preferred_x)))
-    cand_xs.extend([centered_x, x_min, max(x_min, x_max - w_mm)])
+        cand_xs.append(max(x_min, min(max(x_min, max_right - w_mm), preferred_x)))
+    if align_to_ruled or allow_minor_margin_overhang:
+        cand_xs.extend([x_min, centered_x, max(x_min, max_right - w_mm)])
+    else:
+        cand_xs.extend([centered_x, x_min, max(x_min, max_right - w_mm)])
 
     cand_ys: list[float] = []
     if preferred_y is not None:
         cand_ys.append(max(y_min, min(y_max - h_mm, preferred_y)))
+    if align_to_ruled and dest_page.paper_type == "ruled" and dest_page.ruled_baselines_mm:
+        first_line_drop = min(6.0, max(2.5, h_mm * 0.35))
+        for ry in dest_page.ruled_baselines_mm:
+            aligned_y = max(y_min, ry - first_line_drop)
+            if aligned_y + h_mm <= y_max + 0.01:
+                cand_ys.append(aligned_y)
     cand_ys.append(y_min)
     for box in occupied:
         cand_ys.append(box.y1 + 4.0)
@@ -387,6 +455,122 @@ def _find_non_overlapping_slot(
     return None
 
 
+def _create_blank_page_from_config(state: "ActiveProjectState", doc: DrawingDocument) -> DrawingPage:
+    """Create a new empty DrawingPage matching active PageConfig or reference document geometry."""
+    cfg = state.page_config
+    ref_page = doc.pages[0] if doc.pages else None
+    eff_w, eff_h = cfg.effective_dimensions() if hasattr(cfg, "effective_dimensions") else (
+        ref_page.width_mm if ref_page else 210.0,
+        ref_page.height_mm if ref_page else 297.0,
+    )
+    width_mm = float(eff_w)
+    height_mm = float(eff_h)
+    margin_left = float(getattr(cfg, "margin_left_mm", ref_page.margin_left_mm if ref_page else 15.0))
+    margin_top = float(getattr(cfg, "margin_top_mm", ref_page.margin_top_mm if ref_page else 20.0))
+    margin_right = float(getattr(cfg, "margin_right_mm", ref_page.margin_right_mm if ref_page else 15.0))
+    margin_bottom = float(getattr(cfg, "margin_bottom_mm", ref_page.margin_bottom_mm if ref_page else 20.0))
+    paper_type = str(getattr(cfg, "paper_type", ref_page.paper_type if ref_page else "unruled"))
+    draw_ruled = bool(getattr(cfg, "draw_ruled_lines", ref_page.draw_ruled_lines if ref_page else False))
+    if hasattr(cfg, "ruled_baseline_positions") and paper_type == "ruled":
+        ruled_ys = list(cfg.ruled_baseline_positions())
+    elif ref_page is not None and paper_type == "ruled":
+        ruled_ys = list(ref_page.ruled_baselines_mm)
+    else:
+        ruled_ys = []
+    pg = DrawingPage(
+        page_index=len(doc.pages),
+        width_mm=width_mm,
+        height_mm=height_mm,
+        margin_left_mm=margin_left,
+        margin_top_mm=margin_top,
+        margin_right_mm=margin_right,
+        margin_bottom_mm=margin_bottom,
+        paper_type="ruled" if paper_type == "ruled" else "unruled",
+        draw_ruled_lines=draw_ruled,
+        ruled_baselines_mm=ruled_ys,
+    )
+    pg.sync_flat_strokes()
+    return pg
+
+
+def append_new_blank_page(
+    state: "ActiveProjectState",
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Append an empty page using active page configuration with Undo/Redo and G-code sync."""
+    doc = ensure_drawing_document(state)
+    if doc is None:
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    _push_undo(state)
+    new_page = _create_blank_page_from_config(state, doc)
+    doc.pages.append(new_page)
+    new_idx = len(doc.pages) - 1
+    state.selected_page_index = new_idx
+    state.selected_element_kind = ""
+    state.selected_element_id = ""
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Created new Page {new_idx + 1}.")
+    warnings = _recompute_post_edit_warnings(state, new_idx, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Created Page {new_idx + 1}.",
+        warnings=warnings,
+        new_page_index=new_idx,
+    )
+
+
+def _overflow_result(
+    dest_page: DrawingPage,
+    dest_page_index: int,
+    kind: str,
+    element_id: str,
+    w_mm: float,
+    h_mm: float,
+    *,
+    can_shrink: bool = True,
+) -> DocumentEditResult:
+    x_min, y_min, x_max, y_max = _page_printable_bounds(dest_page)
+    usable_w = x_max - x_min
+    usable_h = y_max - y_min
+    code = "ELEMENT_TOO_LARGE" if (w_mm > usable_w + 0.01 or h_mm > usable_h + 0.01) else "NO_ROOM_ON_PAGE"
+    return DocumentEditResult(
+        ok=False,
+        message=(
+            f"The selected element does not fit on this page. "
+            f"Page {dest_page_index + 1} does not have enough free room for {kind} '{element_id}' "
+            f"({w_mm:.1f} × {h_mm:.1f} mm) without overlapping existing content or exceeding margins."
+        ),
+        overflow_code=code,
+        can_shrink=can_shrink,
+    )
+
+
+def _cleanup_empty_src_page(doc: DrawingDocument, src_page_index: int, dest_page_index: int) -> int:
+    """Remove source page when completely empty and more than 1 page remains; return adjusted dest index."""
+    final_dest_index = dest_page_index
+    if not (0 <= src_page_index < len(doc.pages)):
+        return final_dest_index
+    src_page = doc.pages[src_page_index]
+    if (
+        len(doc.pages) > 1
+        and src_page_index != final_dest_index
+        and not src_page.text_blocks
+        and not getattr(src_page, "table_blocks", [])
+        and not src_page.diagram_blocks
+        and not getattr(src_page, "image_blocks", [])
+        and not getattr(src_page, "separator_blocks", [])
+        and not src_page.reserved_regions
+    ):
+        doc.pages.pop(src_page_index)
+        if src_page_index < final_dest_index:
+            final_dest_index -= 1
+        for i, p in enumerate(doc.pages):
+            p.page_index = i
+    return final_dest_index
+
+
 def move_diagram_between_pages(
     state: "ActiveProjectState",
     src_page_index: int,
@@ -395,6 +579,7 @@ def move_diagram_between_pages(
     *,
     target_x_mm: float | None = None,
     target_y_mm: float | None = None,
+    create_if_missing: bool = False,
     machine: MachineProfile | None = None,
 ) -> DocumentEditResult:
     """Move a diagram cleanly from src_page to dest_page without duplication and with room validation."""
@@ -403,13 +588,13 @@ def move_diagram_between_pages(
         return DocumentEditResult(ok=False, message="No active document loaded.")
     if not (0 <= src_page_index < len(doc.pages)):
         return DocumentEditResult(ok=False, message="Invalid source page index.")
-    if not (0 <= dest_page_index < len(doc.pages)):
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
         return DocumentEditResult(ok=False, message="Invalid destination page index.")
     if src_page_index == dest_page_index:
         return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
 
     src_page = doc.pages[src_page_index]
-    dest_page = doc.pages[dest_page_index]
     idx = next((i for i, db in enumerate(src_page.diagram_blocks) if db.diagram_id == diagram_id), -1)
     if idx < 0:
         return DocumentEditResult(
@@ -418,6 +603,7 @@ def move_diagram_between_pages(
         )
 
     db = src_page.diagram_blocks[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
     slot = _find_non_overlapping_slot(
         dest_page,
         db.bbox_mm.width,
@@ -426,16 +612,19 @@ def move_diagram_between_pages(
         target_y_mm,
     )
     if slot is None:
-        return DocumentEditResult(
-            ok=False,
-            message=(
-                f"Page {dest_page_index + 1} does not have enough free room to place diagram '{diagram_id}' "
-                f"({db.bbox_mm.width:.1f} × {db.bbox_mm.height:.1f} mm) without overlapping existing content "
-                "or exceeding margins."
-            ),
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            "diagram",
+            diagram_id,
+            db.bbox_mm.width,
+            db.bbox_mm.height,
+            can_shrink=True,
         )
 
     _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
     place_x, place_y = slot
     moved_block = db.translated(place_x - db.bbox_mm.x0, place_y - db.bbox_mm.y0)
 
@@ -444,20 +633,7 @@ def move_diagram_between_pages(
     src_page.sync_flat_strokes()
     dest_page.sync_flat_strokes()
 
-    # Remove source page only if completely empty AND more than 1 page exists
-    final_dest_index = dest_page_index
-    if (
-        len(doc.pages) > 1
-        and not src_page.text_blocks
-        and not getattr(src_page, "table_blocks", [])
-        and not src_page.diagram_blocks
-        and not src_page.reserved_regions
-    ):
-        doc.pages.pop(src_page_index)
-        if src_page_index < final_dest_index:
-            final_dest_index -= 1
-        for i, p in enumerate(doc.pages):
-            p.page_index = i
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
 
     for det in state.detected_diagrams:
         if det.id == diagram_id:
@@ -499,6 +675,8 @@ def delete_element(
         (kind == "text" and any(tb.id == element_id for tb in pg.text_blocks))
         or (kind == "table" and any(tbl.table_id == element_id for tbl in getattr(pg, "table_blocks", [])))
         or (kind == "diagram" and any(db.diagram_id == element_id for db in pg.diagram_blocks))
+        or (kind == "image" and any(im.image_id == element_id for im in getattr(pg, "image_blocks", [])))
+        or (kind == "separator" and any(sp.id == element_id for sp in getattr(pg, "separator_blocks", [])))
         or (kind == "reserved" and any(rr.diagram_id == element_id for rr in pg.reserved_regions))
     )
     if not exists:
@@ -515,6 +693,10 @@ def delete_element(
             if det.id == element_id:
                 det.inclusion_choice = "exclude_reflow"
                 break
+    elif kind == "image":
+        pg.image_blocks = [im for im in getattr(pg, "image_blocks", []) if im.image_id != element_id]
+    elif kind == "separator":
+        pg.separator_blocks = [sp for sp in getattr(pg, "separator_blocks", []) if sp.id != element_id]
     elif kind == "reserved":
         pg.reserved_regions = [rr for rr in pg.reserved_regions if rr.diagram_id != element_id]
 
@@ -525,6 +707,8 @@ def delete_element(
         and not pg.text_blocks
         and not getattr(pg, "table_blocks", [])
         and not pg.diagram_blocks
+        and not getattr(pg, "image_blocks", [])
+        and not getattr(pg, "separator_blocks", [])
         and not pg.reserved_regions
     ):
         doc.pages.pop(page_index)
@@ -765,32 +949,43 @@ def move_table_between_pages(
     dest_page_index: int,
     table_id: str,
     *,
+    create_if_missing: bool = False,
     machine: MachineProfile | None = None,
 ) -> DocumentEditResult:
     """Move a structured table cleanly between pages preserving borders and cell handwriting."""
     doc = ensure_drawing_document(state)
     if doc is None:
         return DocumentEditResult(ok=False, message="No active document loaded.")
-    if not (0 <= src_page_index < len(doc.pages)) or not (0 <= dest_page_index < len(doc.pages)):
+    if not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid page index.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
         return DocumentEditResult(ok=False, message="Invalid page index.")
     if src_page_index == dest_page_index:
         return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
 
     src_page = doc.pages[src_page_index]
-    dest_page = doc.pages[dest_page_index]
     idx = next((i for i, t in enumerate(src_page.table_blocks) if t.table_id == table_id), -1)
     if idx < 0:
         return DocumentEditResult(ok=False, message=f"Table '{table_id}' not found.")
 
     tbl = src_page.table_blocks[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
     slot = _find_non_overlapping_slot(dest_page, tbl.bbox_mm.width, tbl.bbox_mm.height, None, None)
     if slot is None:
-        return DocumentEditResult(
-            ok=False,
-            message=f"Page {dest_page_index + 1} does not have enough free room for table '{table_id}'.",
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            "table",
+            table_id,
+            tbl.bbox_mm.width,
+            tbl.bbox_mm.height,
+            can_shrink=not tbl.geometry_locked,
         )
 
     _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
     px, py = slot
     moved_tbl = tbl.translated(px - tbl.bbox_mm.x0, py - tbl.bbox_mm.y0)
     src_page.table_blocks.pop(idx)
@@ -798,19 +993,7 @@ def move_table_between_pages(
     src_page.sync_flat_strokes()
     dest_page.sync_flat_strokes()
 
-    final_dest_index = dest_page_index
-    if (
-        len(doc.pages) > 1
-        and not src_page.text_blocks
-        and not src_page.table_blocks
-        and not src_page.diagram_blocks
-        and not src_page.reserved_regions
-    ):
-        doc.pages.pop(src_page_index)
-        if src_page_index < final_dest_index:
-            final_dest_index -= 1
-        for i, p in enumerate(doc.pages):
-            p.page_index = i
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
 
     state.selected_page_index = final_dest_index
     state.selected_element_kind = "table"
@@ -824,6 +1007,643 @@ def move_table_between_pages(
         message=f"Moved table '{table_id}' to Page {final_dest_index + 1}.",
         warnings=warnings,
         new_page_index=final_dest_index,
+    )
+
+
+def move_text_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    block_id: str,
+    *,
+    target_x_mm: float | None = None,
+    target_y_mm: float | None = None,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move a text block/paragraph/numbered list between pages preserving style, strokes, and numbering."""
+    doc = ensure_drawing_document(state)
+    if doc is None:
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    if not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid source page index.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid destination page index.")
+    if src_page_index == dest_page_index:
+        return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
+
+    src_page = doc.pages[src_page_index]
+    idx = next((i for i, tb in enumerate(src_page.text_blocks) if tb.id == block_id), -1)
+    if idx < 0:
+        return DocumentEditResult(ok=False, message=f"Text block '{block_id}' not found on Page {src_page_index + 1}.")
+
+    tb = src_page.text_blocks[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+    pref_x = target_x_mm if target_x_mm is not None else max(dest_page.margin_left_mm, tb.bbox_mm.x0)
+    slot = _find_non_overlapping_slot(
+        dest_page,
+        tb.bbox_mm.width,
+        tb.bbox_mm.height,
+        pref_x,
+        target_y_mm,
+        align_to_ruled=True,
+        allow_minor_margin_overhang=True,
+    )
+    if slot is None:
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            "text block",
+            block_id,
+            tb.bbox_mm.width,
+            tb.bbox_mm.height,
+            can_shrink=True,
+        )
+
+    _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
+    px, py = slot
+    moved_tb = tb.translated(px - tb.bbox_mm.x0, py - tb.bbox_mm.y0)
+    src_page.text_blocks.pop(idx)
+    dest_page.text_blocks.append(moved_tb)
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+
+    state.selected_page_index = final_dest_index
+    state.selected_element_kind = "text"
+    state.selected_element_id = block_id
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Moved text block '{block_id}' to Page {final_dest_index + 1}.")
+    warnings = _recompute_post_edit_warnings(state, final_dest_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Moved text block '{block_id}' to Page {final_dest_index + 1} at ({px:.1f}, {py:.1f}) mm.",
+        warnings=warnings,
+        new_page_index=final_dest_index,
+    )
+
+
+def move_reserved_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    diagram_id: str,
+    *,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move a reserved blank region between pages with overlap validation."""
+    doc = ensure_drawing_document(state)
+    if doc is None:
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    if not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid source page index.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid destination page index.")
+    if src_page_index == dest_page_index:
+        return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
+
+    src_page = doc.pages[src_page_index]
+    idx = next((i for i, rr in enumerate(src_page.reserved_regions) if rr.diagram_id == diagram_id), -1)
+    if idx < 0:
+        return DocumentEditResult(ok=False, message=f"Reserved region '{diagram_id}' not found.")
+
+    rr = src_page.reserved_regions[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+    w, h = rr.bbox_mm.width, rr.bbox_mm.height
+    slot = _find_non_overlapping_slot(dest_page, w, h, None, None)
+    if slot is None:
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            "reserved region",
+            diagram_id,
+            w,
+            h,
+            can_shrink=True,
+        )
+
+    _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
+    px, py = slot
+    moved_rr = rr.model_copy(update={"bbox_mm": BBox(x0=px, y0=py, x1=px + w, y1=py + h)})
+    src_page.reserved_regions.pop(idx)
+    dest_page.reserved_regions.append(moved_rr)
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+    for det in state.detected_diagrams:
+        if det.id == diagram_id:
+            det.page_number = final_dest_index + 1
+            break
+
+    state.selected_page_index = final_dest_index
+    state.selected_element_kind = "reserved"
+    state.selected_element_id = diagram_id
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Moved reserved region '{diagram_id}' to Page {final_dest_index + 1}.")
+    warnings = _recompute_post_edit_warnings(state, final_dest_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Moved reserved region '{diagram_id}' to Page {final_dest_index + 1}.",
+        warnings=warnings,
+        new_page_index=final_dest_index,
+    )
+
+
+def move_image_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    image_id: str,
+    *,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move an image block cleanly between pages preserving raster bytes, crop, rotation, and tracing."""
+    doc = ensure_drawing_document(state)
+    if doc is None:
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    if not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid source page index.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid destination page index.")
+    if src_page_index == dest_page_index:
+        return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
+
+    src_page = doc.pages[src_page_index]
+    idx = next((i for i, im in enumerate(src_page.image_blocks) if im.image_id == image_id), -1)
+    if idx < 0:
+        return DocumentEditResult(ok=False, message=f"Image '{image_id}' not found.")
+
+    im = src_page.image_blocks[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+    slot = _find_non_overlapping_slot(dest_page, im.bbox_mm.width, im.bbox_mm.height, None, None)
+    if slot is None:
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            "image",
+            image_id,
+            im.bbox_mm.width,
+            im.bbox_mm.height,
+            can_shrink=True,
+        )
+
+    _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
+    px, py = slot
+    moved_im = im.translated(px - im.bbox_mm.x0, py - im.bbox_mm.y0)
+    src_page.image_blocks.pop(idx)
+    dest_page.image_blocks.append(moved_im)
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+    return _sync_state_after_edit(
+        state,
+        doc,
+        page_index=final_dest_index,
+        kind="image",
+        element_id=image_id,
+        reason=f"Moved image '{image_id}' to Page {final_dest_index + 1}.",
+        machine=machine,
+    )
+
+
+def move_separator_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    sep_id: str,
+    *,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move a horizontal separator between pages."""
+    doc = ensure_drawing_document(state)
+    if doc is None or not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid destination page index.")
+    if src_page_index == dest_page_index:
+        return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
+
+    src_page = doc.pages[src_page_index]
+    idx = next((i for i, sp in enumerate(src_page.separator_blocks) if sp.id == sep_id), -1)
+    if idx < 0:
+        return DocumentEditResult(ok=False, message=f"Separator '{sep_id}' not found.")
+
+    sp = src_page.separator_blocks[idx]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+    slot = _find_non_overlapping_slot(dest_page, sp.bbox_mm.width, sp.bbox_mm.height, dest_page.margin_left_mm, None)
+    if slot is None:
+        return _overflow_result(dest_page, dest_page_index, "separator", sep_id, sp.bbox_mm.width, sp.bbox_mm.height, can_shrink=False)
+
+    _push_undo(state)
+    if creating_new:
+        doc.pages.append(dest_page)
+    px, py = slot
+    moved_sp = sp.translated(px - sp.bbox_mm.x0, py - sp.bbox_mm.y0)
+    src_page.separator_blocks.pop(idx)
+    dest_page.separator_blocks.append(moved_sp)
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+    return _sync_state_after_edit(
+        state,
+        doc,
+        page_index=final_dest_index,
+        kind="separator",
+        element_id=sep_id,
+        reason=f"Moved separator '{sep_id}' to Page {final_dest_index + 1}.",
+        machine=machine,
+    )
+
+
+def move_element_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    kind: str,
+    element_id: str,
+    *,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Unified dispatcher moving text, table, diagram, or reserved block across pages."""
+    if kind == "text":
+        return move_text_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    if kind == "table":
+        return move_table_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    if kind == "diagram":
+        return move_diagram_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    if kind == "reserved":
+        return move_reserved_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    if kind == "image":
+        return move_image_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    if kind == "separator":
+        return move_separator_between_pages(
+            state,
+            src_page_index,
+            dest_page_index,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=machine,
+        )
+    return DocumentEditResult(ok=False, message=f"Unsupported element type '{kind}'.")
+
+
+def shrink_element_to_fit_page(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    kind: str,
+    element_id: str,
+    *,
+    create_if_missing: bool = False,
+    synthesizer: HandwritingSynthesizer | None = None,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Explicit user-confirmed shrink & transfer when destination page cannot fit full-size element."""
+    doc = ensure_drawing_document(state)
+    if doc is None or not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid destination page index.")
+    src_page = doc.pages[src_page_index]
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+
+    ratios = (0.90, 0.80, 0.72, 0.64, 0.55, 0.45)
+
+    if kind == "diagram":
+        idx = next((i for i, d in enumerate(src_page.diagram_blocks) if d.diagram_id == element_id), -1)
+        if idx < 0:
+            return DocumentEditResult(ok=False, message=f"Diagram '{element_id}' not found.")
+        db = src_page.diagram_blocks[idx]
+        chosen: tuple[DrawingDiagramBlock, tuple[float, float]] | None = None
+        for r in ratios:
+            cand_w = max(15.0, db.bbox_mm.width * r)
+            scaled = db.resized_proportionally(cand_w)
+            slot = _find_non_overlapping_slot(dest_page, scaled.bbox_mm.width, scaled.bbox_mm.height, None, None)
+            if slot is not None:
+                chosen = (scaled, slot)
+                break
+        if chosen is None:
+            return DocumentEditResult(
+                ok=False,
+                message=f"Could not reduce diagram '{element_id}' enough to fit cleanly on Page {dest_page_index + 1}.",
+            )
+        scaled, (px, py) = chosen
+        _push_undo(state)
+        if creating_new:
+            doc.pages.append(dest_page)
+        moved = scaled.translated(px - scaled.bbox_mm.x0, py - scaled.bbox_mm.y0)
+        src_page.diagram_blocks.pop(idx)
+        dest_page.diagram_blocks.append(moved)
+
+    elif kind == "table":
+        idx = next((i for i, t in enumerate(src_page.table_blocks) if t.table_id == element_id), -1)
+        if idx < 0:
+            return DocumentEditResult(ok=False, message=f"Table '{element_id}' not found.")
+        tbl = src_page.table_blocks[idx]
+        synth = TableSynthesizer(synthesizer or HandwritingSynthesizer())
+        profile = state.active_profile or HandwritingProfile(name="Default Parametric Style")
+        cfg = SynthesisConfig.from_page_config(state.page_config, base=state.synthesis_config)
+        chosen_t: tuple[DrawingTableBlock, tuple[float, float]] | None = None
+        for r in ratios[:5]:
+            new_cws = [round(max(10.0, cw * r), 2) for cw in tbl.col_widths_mm]
+            new_rhs = [round(max(5.5, rh * r), 2) for rh in tbl.row_heights_mm]
+            cand_tbl = tbl.model_copy(
+                update={"col_widths_mm": new_cws, "row_heights_mm": new_rhs, "geometry_locked": False}
+            )
+            rebuilt = synth.rebuild_table_geometry_and_strokes(cand_tbl, profile=profile, config=cfg)
+            rebuilt = rebuilt.model_copy(update={"geometry_locked": tbl.geometry_locked})
+            slot = _find_non_overlapping_slot(dest_page, rebuilt.bbox_mm.width, rebuilt.bbox_mm.height, None, None)
+            if slot is not None:
+                chosen_t = (rebuilt, slot)
+                break
+        if chosen_t is None:
+            return DocumentEditResult(
+                ok=False,
+                message=f"Could not reduce table '{element_id}' enough to fit cleanly on Page {dest_page_index + 1}.",
+            )
+        rebuilt, (px, py) = chosen_t
+        _push_undo(state)
+        if creating_new:
+            doc.pages.append(dest_page)
+        src_page.table_blocks.pop(idx)
+        dest_page.table_blocks.append(rebuilt.translated(px - rebuilt.bbox_mm.x0, py - rebuilt.bbox_mm.y0))
+
+    elif kind == "text":
+        idx = next((i for i, tb in enumerate(src_page.text_blocks) if tb.id == element_id), -1)
+        if idx < 0:
+            return DocumentEditResult(ok=False, message=f"Text block '{element_id}' not found.")
+        tb = src_page.text_blocks[idx]
+        chosen_tb: tuple[DrawingTextBlock, tuple[float, float]] | None = None
+        for r in ratios[:5]:
+            ox, oy = tb.bbox_mm.x0, tb.bbox_mm.y0
+            new_strokes = scale_strokes(tb.strokes, ox, oy, r, r)
+            new_box = BBox(
+                x0=ox,
+                y0=oy,
+                x1=ox + max(8.0, tb.bbox_mm.width * r),
+                y1=oy + max(4.0, tb.bbox_mm.height * r),
+            )
+            cand_tb = tb.model_copy(update={"strokes": new_strokes, "bbox_mm": new_box})
+            slot = _find_non_overlapping_slot(
+                dest_page,
+                cand_tb.bbox_mm.width,
+                cand_tb.bbox_mm.height,
+                dest_page.margin_left_mm,
+                None,
+                align_to_ruled=True,
+            )
+            if slot is not None:
+                chosen_tb = (cand_tb, slot)
+                break
+        if chosen_tb is None:
+            return DocumentEditResult(
+                ok=False,
+                message=f"Could not reduce text block '{element_id}' enough to fit cleanly on Page {dest_page_index + 1}.",
+            )
+        cand_tb, (px, py) = chosen_tb
+        _push_undo(state)
+        if creating_new:
+            doc.pages.append(dest_page)
+        src_page.text_blocks.pop(idx)
+        dest_page.text_blocks.append(cand_tb.translated(px - cand_tb.bbox_mm.x0, py - cand_tb.bbox_mm.y0))
+
+    elif kind == "reserved":
+        idx = next((i for i, rr in enumerate(src_page.reserved_regions) if rr.diagram_id == element_id), -1)
+        if idx < 0:
+            return DocumentEditResult(ok=False, message=f"Reserved region '{element_id}' not found.")
+        rr = src_page.reserved_regions[idx]
+        chosen_rr: tuple[ReservedBlankRegion, tuple[float, float]] | None = None
+        for r in ratios:
+            nw = max(10.0, rr.bbox_mm.width * r)
+            nh = max(8.0, rr.bbox_mm.height * r)
+            slot = _find_non_overlapping_slot(dest_page, nw, nh, None, None)
+            if slot is not None:
+                chosen_rr = (rr, slot)
+                rr = rr.model_copy(
+                    update={"bbox_mm": BBox(x0=slot[0], y0=slot[1], x1=slot[0] + nw, y1=slot[1] + nh)}
+                )
+                break
+        if chosen_rr is None:
+            return DocumentEditResult(
+                ok=False,
+                message=f"Could not reduce reserved region '{element_id}' to fit cleanly on Page {dest_page_index + 1}.",
+            )
+        _push_undo(state)
+        if creating_new:
+            doc.pages.append(dest_page)
+        src_page.reserved_regions.pop(idx)
+        dest_page.reserved_regions.append(rr)
+    else:
+        return DocumentEditResult(ok=False, message=f"Unsupported element type '{kind}'.")
+
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+    if kind in {"diagram", "reserved"}:
+        for det in state.detected_diagrams:
+            if det.id == element_id:
+                det.page_number = final_dest_index + 1
+                break
+
+    state.selected_page_index = final_dest_index
+    state.selected_element_kind = kind
+    state.selected_element_id = element_id
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Resized & moved {kind} '{element_id}' to Page {final_dest_index + 1}.")
+    warnings = _recompute_post_edit_warnings(state, final_dest_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Reduced size and moved {kind} '{element_id}' to Page {final_dest_index + 1}.",
+        warnings=warnings,
+        new_page_index=final_dest_index,
+    )
+
+
+def duplicate_element(
+    state: "ActiveProjectState",
+    page_index: int,
+    kind: str,
+    element_id: str,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Create an independent duplicate of the selected element on the page (or a new page if full)."""
+    doc = ensure_drawing_document(state)
+    if doc is None or not (0 <= page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="No active document page to duplicate from.")
+    pg = doc.pages[page_index]
+    suffix = uuid.uuid4().hex[:5]
+
+    if kind == "text":
+        orig = next((t for t in pg.text_blocks if t.id == element_id), None)
+        if orig is None:
+            return DocumentEditResult(ok=False, message=f"Text block '{element_id}' not found.")
+        w, h = orig.bbox_mm.width, orig.bbox_mm.height
+        slot = _find_non_overlapping_slot(pg, w, h, orig.bbox_mm.x0, orig.bbox_mm.y1 + 4.0, align_to_ruled=True)
+        dest_idx = page_index
+        dest_pg = pg
+        created_new = False
+        if slot is None:
+            dest_pg = _create_blank_page_from_config(state, doc)
+            dest_idx = len(doc.pages)
+            slot = _find_non_overlapping_slot(dest_pg, w, h, dest_pg.margin_left_mm, None, align_to_ruled=True)
+            created_new = True
+        if slot is None:
+            return _overflow_result(dest_pg, dest_idx, "text block", element_id, w, h, can_shrink=False)
+        _push_undo(state)
+        if created_new:
+            doc.pages.append(dest_pg)
+        new_id = f"tb_{suffix}"
+        dup = orig.translated(slot[0] - orig.bbox_mm.x0, slot[1] - orig.bbox_mm.y0).model_copy(update={"id": new_id})
+        dest_pg.text_blocks.append(dup)
+
+    elif kind == "table":
+        orig_t = next((t for t in pg.table_blocks if t.table_id == element_id), None)
+        if orig_t is None:
+            return DocumentEditResult(ok=False, message=f"Table '{element_id}' not found.")
+        w, h = orig_t.bbox_mm.width, orig_t.bbox_mm.height
+        slot = _find_non_overlapping_slot(pg, w, h, orig_t.bbox_mm.x0, orig_t.bbox_mm.y1 + 4.0)
+        dest_idx = page_index
+        dest_pg = pg
+        created_new = False
+        if slot is None:
+            dest_pg = _create_blank_page_from_config(state, doc)
+            dest_idx = len(doc.pages)
+            slot = _find_non_overlapping_slot(dest_pg, w, h, None, None)
+            created_new = True
+        if slot is None:
+            return _overflow_result(dest_pg, dest_idx, "table", element_id, w, h, can_shrink=False)
+        _push_undo(state)
+        if created_new:
+            doc.pages.append(dest_pg)
+        new_id = f"tbl_{suffix}"
+        dup_t = orig_t.translated(slot[0] - orig_t.bbox_mm.x0, slot[1] - orig_t.bbox_mm.y0).model_copy(
+            update={"table_id": new_id}
+        )
+        dest_pg.table_blocks.append(dup_t)
+
+    elif kind == "diagram":
+        orig_d = next((d for d in pg.diagram_blocks if d.diagram_id == element_id), None)
+        if orig_d is None:
+            return DocumentEditResult(ok=False, message=f"Diagram '{element_id}' not found.")
+        w, h = orig_d.bbox_mm.width, orig_d.bbox_mm.height
+        slot = _find_non_overlapping_slot(pg, w, h, orig_d.bbox_mm.x0, orig_d.bbox_mm.y1 + 4.0)
+        dest_idx = page_index
+        dest_pg = pg
+        created_new = False
+        if slot is None:
+            dest_pg = _create_blank_page_from_config(state, doc)
+            dest_idx = len(doc.pages)
+            slot = _find_non_overlapping_slot(dest_pg, w, h, None, None)
+            created_new = True
+        if slot is None:
+            return _overflow_result(dest_pg, dest_idx, "diagram", element_id, w, h, can_shrink=False)
+        _push_undo(state)
+        if created_new:
+            doc.pages.append(dest_pg)
+        new_id = f"diag_{suffix}"
+        dup_d = orig_d.translated(slot[0] - orig_d.bbox_mm.x0, slot[1] - orig_d.bbox_mm.y0).model_copy(
+            update={"diagram_id": new_id}
+        )
+        dest_pg.diagram_blocks.append(dup_d)
+
+    elif kind == "reserved":
+        orig_r = next((r for r in pg.reserved_regions if r.diagram_id == element_id), None)
+        if orig_r is None:
+            return DocumentEditResult(ok=False, message=f"Reserved region '{element_id}' not found.")
+        w, h = orig_r.bbox_mm.width, orig_r.bbox_mm.height
+        slot = _find_non_overlapping_slot(pg, w, h, orig_r.bbox_mm.x0, orig_r.bbox_mm.y1 + 4.0)
+        dest_idx = page_index
+        dest_pg = pg
+        created_new = False
+        if slot is None:
+            dest_pg = _create_blank_page_from_config(state, doc)
+            dest_idx = len(doc.pages)
+            slot = _find_non_overlapping_slot(dest_pg, w, h, None, None)
+            created_new = True
+        if slot is None:
+            return _overflow_result(dest_pg, dest_idx, "reserved region", element_id, w, h, can_shrink=False)
+        _push_undo(state)
+        if created_new:
+            doc.pages.append(dest_pg)
+        new_id = f"res_{suffix}"
+        dup_r = orig_r.model_copy(
+            update={"diagram_id": new_id, "bbox_mm": BBox(x0=slot[0], y0=slot[1], x1=slot[0] + w, y1=slot[1] + h)}
+        )
+        dest_pg.reserved_regions.append(dup_r)
+
+    else:
+        return DocumentEditResult(ok=False, message=f"Unsupported element type '{kind}'.")
+
+    dest_pg.sync_flat_strokes()
+    state.selected_page_index = dest_idx
+    state.selected_element_kind = kind
+    state.selected_element_id = new_id
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Duplicated {kind} '{element_id}' as '{new_id}' on Page {dest_idx + 1}.")
+    warnings = _recompute_post_edit_warnings(state, dest_idx, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Duplicated {kind} '{element_id}' onto Page {dest_idx + 1}.",
+        warnings=warnings,
+        new_page_index=dest_idx,
     )
 
 

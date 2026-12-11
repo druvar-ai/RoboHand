@@ -11,6 +11,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -34,11 +36,13 @@ from core.document.editor_session import (
     DocumentEditResult,
     delete_element,
     detect_page_overlaps,
+    duplicate_element,
     edit_text_block_content,
     ensure_drawing_document,
     insert_library_diagram_into_page,
     move_diagram_between_pages,
     move_diagram_block,
+    move_element_between_pages,
     move_table_between_pages,
     move_table_block,
     move_text_block,
@@ -46,6 +50,7 @@ from core.document.editor_session import (
     reorder_page_element,
     resize_diagram_block,
     resize_table_block,
+    shrink_element_to_fit_page,
     undo_edit,
     update_table_structure,
 )
@@ -57,6 +62,7 @@ from core.printer.multipass import build_multipass_plan
 from core.security import atomic_write_text
 from ui.dialogs.confirm_dialog import confirm_destructive_action
 from ui.dialogs.diagram_library_selector_dialog import DiagramLibrarySelectorDialog
+from ui.dialogs.move_to_page_dialog import MoveToPageDialog, prompt_overflow_resolution
 from ui.dialogs.sample_comparison_dialog import SampleComparisonDialog
 from ui.dialogs.table_editor_dialog import TableEditorDialog
 from ui.generation_helper import generate_trajectories_sync
@@ -166,8 +172,27 @@ class HandwritingPreviewPage(BasePage):
         self.btn_delete_elem.setEnabled(False)
         self.btn_delete_elem.clicked.connect(lambda: self.delete_selected_element(confirm=True))
 
+        self.btn_duplicate_elem = QPushButton("Duplicate")
+        self.btn_duplicate_elem.setProperty("secondary", True)
+        self.btn_duplicate_elem.setToolTip("Duplicate the selected element")
+        self.btn_duplicate_elem.setEnabled(False)
+        self.btn_duplicate_elem.clicked.connect(self.duplicate_selected_element)
+
+        self.btn_move_prev = QPushButton("Move to Previous Page")
+        self.btn_move_prev.setProperty("secondary", True)
+        self.btn_move_prev.setToolTip("Move the selected element to the preceding page")
+        self.btn_move_prev.setEnabled(False)
+        self.btn_move_prev.clicked.connect(lambda: self.move_selected_to_previous_page(interactive=True))
+
+        self.btn_move_next = QPushButton("Move to Next Page")
+        self.btn_move_next.setProperty("secondary", True)
+        self.btn_move_next.setToolTip("Move the selected element to the next page (or create a new page)")
+        self.btn_move_next.setEnabled(False)
+        self.btn_move_next.clicked.connect(lambda: self.move_selected_to_next_page(interactive=True))
+
         self.btn_move_to_page = QPushButton("Move to Page...")
         self.btn_move_to_page.setProperty("secondary", True)
+        self.btn_move_to_page.setToolTip("Choose a specific destination page or create a new page")
         self.btn_move_to_page.setEnabled(False)
         self.btn_move_to_page.clicked.connect(self._prompt_move_element_page)
 
@@ -201,13 +226,24 @@ class HandwritingPreviewPage(BasePage):
             self.btn_edit_elem,
             self.btn_reorder_up,
             self.btn_reorder_down,
-            self.btn_delete_elem,
-            self.btn_move_to_page,
             self.btn_save_layout,
         ):
             edit_btn_row.addWidget(b)
         edit_btn_row.addStretch()
         info_grid.addLayout(edit_btn_row, 3, 0, 1, 2)
+
+        transfer_btn_row = QHBoxLayout()
+        transfer_btn_row.setSpacing(6)
+        for b in (
+            self.btn_move_prev,
+            self.btn_move_next,
+            self.btn_move_to_page,
+            self.btn_duplicate_elem,
+            self.btn_delete_elem,
+        ):
+            transfer_btn_row.addWidget(b)
+        transfer_btn_row.addStretch()
+        info_grid.addLayout(transfer_btn_row, 4, 0, 1, 2)
 
         # Categorized Final Review Element Explorer (Paragraphs, Numbered Lists, Tables, Diagrams, Reserved)
         cat_hdr = QHBoxLayout()
@@ -222,13 +258,15 @@ class HandwritingPreviewPage(BasePage):
         self.category_filter_combo.currentIndexChanged.connect(self._refresh_element_list)
         cat_hdr.addWidget(self.category_filter_combo)
         cat_hdr.addStretch()
-        info_grid.addLayout(cat_hdr, 4, 0, 1, 2)
+        info_grid.addLayout(cat_hdr, 5, 0, 1, 2)
 
         self.element_list = QListWidget()
         self.element_list.setMaximumHeight(130)
         self.element_list.currentItemChanged.connect(self._on_element_list_selected)
         self.element_list.itemDoubleClicked.connect(lambda _it: self.edit_selected_element())
-        info_grid.addWidget(self.element_list, 5, 0, 1, 2)
+        self.element_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.element_list.customContextMenuRequested.connect(self._show_element_list_context_menu)
+        info_grid.addWidget(self.element_list, 6, 0, 1, 2)
 
         self.doc_info_section.body_layout.addLayout(info_grid)
         ws_lay.addWidget(self.doc_info_section)
@@ -354,6 +392,11 @@ class HandwritingPreviewPage(BasePage):
         self.preview_widget.diagram_resized.connect(self._on_canvas_diagram_resized)
         if hasattr(self.preview_widget, "library_diagram_dropped"):
             self.preview_widget.library_diagram_dropped.connect(self.insert_library_diagram_by_uid)
+        self.preview_widget.request_move_prev_page.connect(lambda: self.move_selected_to_previous_page(interactive=True))
+        self.preview_widget.request_move_next_page.connect(lambda: self.move_selected_to_next_page(interactive=True))
+        self.preview_widget.request_move_to_page.connect(self._prompt_move_element_page)
+        self.preview_widget.request_duplicate_element.connect(self.duplicate_selected_element)
+        self.preview_widget.request_delete_element.connect(lambda: self.delete_selected_element(confirm=True))
         editor_lay.addWidget(self.preview_widget, 1)
         ws_lay.addWidget(editor_card)
 
@@ -779,42 +822,173 @@ class HandwritingPreviewPage(BasePage):
         self._apply_edit_result(res)
 
     def move_diagram_to_page(self, src_page_idx: int, dest_page_idx: int, diagram_id: str) -> DocumentEditResult:
+        return self._execute_element_page_transfer(
+            src_page_idx,
+            dest_page_idx,
+            "diagram",
+            diagram_id,
+            create_if_missing=False,
+            interactive=False,
+        )
+
+    def _execute_element_page_transfer(
+        self,
+        src_page_idx: int,
+        dest_page_idx: int,
+        kind: str,
+        element_id: str,
+        *,
+        create_if_missing: bool = False,
+        interactive: bool = True,
+    ) -> DocumentEditResult:
         st = self.container.active_state
-        res = move_diagram_between_pages(
+        res = move_element_between_pages(
             st,
             src_page_idx,
             dest_page_idx,
-            diagram_id,
+            kind,
+            element_id,
+            create_if_missing=create_if_missing,
+            machine=st.active_machine,
+        )
+        if res.ok or not interactive or not res.overflow_code:
+            self._apply_edit_result(res, show_dialog=interactive)
+            return res
+
+        action = prompt_overflow_resolution(self, res, f"{kind} '{element_id}'")
+        if action == "shrink":
+            res_shrink = shrink_element_to_fit_page(
+                st,
+                src_page_idx,
+                dest_page_idx,
+                kind,
+                element_id,
+                create_if_missing=create_if_missing,
+                synthesizer=self.container.synthesizer,
+                machine=st.active_machine,
+            )
+            self._apply_edit_result(res_shrink)
+            return res_shrink
+        if action == "move_another":
+            self._prompt_move_element_page()
+        return res
+
+    def move_selected_to_previous_page(self, *, interactive: bool = True) -> DocumentEditResult:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not (st.selected_element_kind and st.selected_element_id):
+            return DocumentEditResult(ok=False, message="No element selected.")
+        if st.selected_page_index <= 0:
+            res = DocumentEditResult(ok=False, message="Selected element is already on Page 1.")
+            if interactive:
+                self._apply_edit_result(res)
+            return res
+        return self._execute_element_page_transfer(
+            st.selected_page_index,
+            st.selected_page_index - 1,
+            st.selected_element_kind,
+            st.selected_element_id,
+            create_if_missing=False,
+            interactive=interactive,
+        )
+
+    def move_selected_to_next_page(self, *, interactive: bool = True) -> DocumentEditResult:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not (st.selected_element_kind and st.selected_element_id):
+            return DocumentEditResult(ok=False, message="No element selected.")
+        dest_idx = st.selected_page_index + 1
+        create_new = False
+        if dest_idx >= len(doc.pages):
+            if interactive:
+                reply = QMessageBox.question(
+                    self,
+                    "Create New Page",
+                    f"Page {dest_idx + 1} does not exist yet.\n\n"
+                    "Create a new page using the current page configuration and move the selected element there?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return DocumentEditResult(ok=False, message="Page creation cancelled.")
+            create_new = True
+        return self._execute_element_page_transfer(
+            st.selected_page_index,
+            dest_idx,
+            st.selected_element_kind,
+            st.selected_element_id,
+            create_if_missing=create_new,
+            interactive=interactive,
+        )
+
+    def _prompt_move_element_page(self) -> None:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not (st.selected_element_kind and st.selected_element_id):
+            return
+        dlg = MoveToPageDialog(
+            doc,
+            current_page_index=st.selected_page_index,
+            element_label=f"{st.selected_element_kind} '{st.selected_element_id}'",
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        dest = dlg.selected_destination()
+        if dest is None:
+            return
+        dest_idx, create_new = dest
+        self._execute_element_page_transfer(
+            st.selected_page_index,
+            dest_idx,
+            st.selected_element_kind,
+            st.selected_element_id,
+            create_if_missing=create_new,
+            interactive=True,
+        )
+
+    def duplicate_selected_element(self) -> DocumentEditResult:
+        st = self.container.active_state
+        if not (st.selected_element_kind and st.selected_element_id):
+            return DocumentEditResult(ok=False, message="No element selected.")
+        res = duplicate_element(
+            st,
+            st.selected_page_index,
+            st.selected_element_kind,
+            st.selected_element_id,
             machine=st.active_machine,
         )
         self._apply_edit_result(res)
         return res
 
-    def _prompt_move_element_page(self) -> None:
+    def _show_element_list_context_menu(self, pos) -> None:
+        item = self.element_list.itemAt(pos)
+        if item is not None:
+            self.element_list.setCurrentItem(item)
         st = self.container.active_state
-        doc = st.drawing_document
-        if doc is None or st.selected_element_kind not in {"diagram", "table"} or not st.selected_element_id:
-            return
-        if len(doc.pages) < 2:
-            QMessageBox.information(self, "Single Page", "Document currently has only 1 page.")
-            return
-        choices = [f"Page {i + 1}" for i in range(len(doc.pages)) if i != st.selected_page_index]
-        choice, ok = QInputDialog.getItem(
-            self,
-            f"Move {st.selected_element_kind.title()} to Page",
-            f"Move '{st.selected_element_id}' to:",
-            choices,
-            0,
-            False,
-        )
-        if not ok or not choice:
-            return
-        dest_idx = int(choice.replace("Page ", "").strip()) - 1
-        if st.selected_element_kind == "table":
-            res = move_table_between_pages(st, st.selected_page_index, dest_idx, st.selected_element_id, machine=st.active_machine)
-            self._apply_edit_result(res)
-        else:
-            self.move_diagram_to_page(st.selected_page_index, dest_idx, st.selected_element_id)
+        has_sel = bool(st.selected_element_kind and st.selected_element_id)
+        menu = QMenu(self)
+        act_prev = menu.addAction("Move to Previous Page")
+        act_prev.setEnabled(has_sel and st.selected_page_index > 0)
+        act_prev.triggered.connect(lambda: self.move_selected_to_previous_page(interactive=True))
+
+        act_next = menu.addAction("Move to Next Page")
+        act_next.setEnabled(has_sel)
+        act_next.triggered.connect(lambda: self.move_selected_to_next_page(interactive=True))
+
+        act_page = menu.addAction("Move to Page...")
+        act_page.setEnabled(has_sel)
+        act_page.triggered.connect(self._prompt_move_element_page)
+
+        menu.addSeparator()
+        act_dup = menu.addAction("Duplicate")
+        act_dup.setEnabled(has_sel)
+        act_dup.triggered.connect(self.duplicate_selected_element)
+
+        act_del = menu.addAction("Delete")
+        act_del.setEnabled(has_sel)
+        act_del.triggered.connect(lambda: self.delete_selected_element(confirm=True))
+        menu.exec(self.element_list.viewport().mapToGlobal(pos))
 
     def open_diagram_library_selector(self) -> None:
         dlg = DiagramLibrarySelectorDialog(self.container, self)
@@ -952,11 +1126,12 @@ class HandwritingPreviewPage(BasePage):
         self._apply_edit_result(res)
         return res
 
-    def _apply_edit_result(self, res: DocumentEditResult) -> None:
+    def _apply_edit_result(self, res: DocumentEditResult, *, show_dialog: bool = True) -> None:
         if not res.ok:
             if res.message:
                 self.status_message.emit(res.message)
-                QMessageBox.warning(self, "Cannot Apply Document Edit", res.message)
+                if show_dialog:
+                    QMessageBox.warning(self, "Cannot Apply Document Edit", res.message)
             self.container.editor_bridge.notify_edit_result(res)
             return
 
@@ -1008,15 +1183,13 @@ class HandwritingPreviewPage(BasePage):
         self.btn_redo.setEnabled(bool(st.editor_redo_stack))
         has_sel = bool(st.selected_element_kind and st.selected_element_id)
         self.btn_delete_elem.setEnabled(has_sel)
+        self.btn_duplicate_elem.setEnabled(has_sel)
         self.btn_edit_elem.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
         self.btn_reorder_up.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
         self.btn_reorder_down.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
-        self.btn_move_to_page.setEnabled(
-            st.selected_element_kind in {"diagram", "table"}
-            and bool(st.selected_element_id)
-            and doc is not None
-            and len(doc.pages) > 1
-        )
+        self.btn_move_prev.setEnabled(has_sel and doc is not None and st.selected_page_index > 0)
+        self.btn_move_next.setEnabled(has_sel and doc is not None)
+        self.btn_move_to_page.setEnabled(has_sel and doc is not None)
         self._refresh_element_list()
 
         warn_parts: list[str] = []
