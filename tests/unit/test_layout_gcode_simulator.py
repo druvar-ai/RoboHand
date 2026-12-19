@@ -26,8 +26,8 @@ def test_paper_to_machine_coordinate_transform() -> None:
         pen_offset_y_mm=-2.0,
         orientation="portrait",
     )
-    assert pt.x == pytest.approx(35.0)
-    assert pt.y == pytest.approx(10.0 + (195.0 - 20.0) - 2.0)
+    assert pt.x == pytest.approx(25.0)
+    assert pt.y == pytest.approx(10.0 + (195.0 - 20.0) + 2.0)
 
 
 @pytest.mark.unit
@@ -62,8 +62,8 @@ def test_gcode_generator_and_simulator_match_trajectories(default_machine: Machi
     assert gen.validation_report.is_valid
     assert "G21" in gen.combined_gcode
     assert "G90" in gen.combined_gcode
-    assert "M104 S0" in gen.combined_gcode
-    assert "M140 S0" in gen.combined_gcode
+    assert "M104" not in gen.combined_gcode
+    assert "M140" not in gen.combined_gcode
     assert "M109" not in gen.combined_gcode
     assert "M190" not in gen.combined_gcode
 

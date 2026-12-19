@@ -66,6 +66,7 @@ def _calibrated_safe_machine() -> MachineProfile:
         bed_depth_mm=220.0,
         origin_x_mm=5.0,
         origin_y_mm=10.0,
+        pen_offset_x_mm=0.0,
         is_calibrated=True,
         paper_surface=PenNozzleCalibration(
             surface_mode="raised_notebook",
@@ -405,5 +406,5 @@ def test_word_editor_images_pages_reflow_autosave_recovery_exports_and_ui(
     # 5. Final G-Code Regeneration & Hardware Safety Verification
     gcode = GCodeGenerator().generate(reopened.trajectories, st.active_machine, GCodeGenerationConfig())
     assert gcode.validation_report.is_valid, gcode.validation_report.errors
-    assert "M104 S0" in gcode.combined_gcode and "M140 S0" in gcode.combined_gcode
+    assert "M104" not in gcode.combined_gcode and "M140" not in gcode.combined_gcode
     assert "G28 X Y Z" not in gcode.combined_gcode

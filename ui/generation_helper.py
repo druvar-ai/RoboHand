@@ -15,10 +15,18 @@ def build_synthesis_config_from_state(container: ServiceContainer) -> SynthesisC
     cfg = SynthesisConfig.from_page_config(st.page_config, base=st.synthesis_config)
     st.synthesis_config = cfg
     st.gcode_config.orientation = st.page_config.orientation
+    st.gcode_config.book_thickness_mm = st.page_config.book_thickness_mm
+    st.gcode_config.page_turn_thickness_delta_mm = st.page_config.page_turn_thickness_delta_mm
+    st.gcode_config.per_page_thickness_mm = dict(st.page_config.per_page_thickness_mm)
     return cfg
 
 
-def check_printer_bed_warning(container: ServiceContainer, page_config: PageConfig) -> str:
+def check_printer_bed_warning(
+    container: ServiceContainer,
+    page_config: PageConfig,
+    *,
+    include_calibration_notice: bool = True,
+) -> str:
     """Return an informative fit/repositioning notice comparing configured sheet to printer travel."""
     machine = container.active_state.active_machine
     if machine is None:
@@ -28,7 +36,11 @@ def check_printer_bed_warning(container: ServiceContainer, page_config: PageConf
     bed_w = usable_x1 - usable_x0
     bed_h = usable_y1 - usable_y0
     needs_mp, pass_cnt, mp_msg = machine.requires_multipass(pw, ph, page_config.orientation)
-    cal_status = "" if machine.is_calibrated else "Machine calibration incomplete (using nominal bounds). "
+    cal_status = (
+        ""
+        if (machine.is_calibrated or not include_calibration_notice)
+        else "Machine calibration incomplete (using nominal bounds). "
+    )
     if needs_mp:
         return (
             f"{cal_status}Notebook ({pw:.1f} × {ph:.1f} mm) exceeds single-pass Y travel ({bed_h:.1f} mm). "

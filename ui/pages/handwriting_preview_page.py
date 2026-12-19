@@ -60,6 +60,7 @@ from core.handwriting.cursive import HUMANIZATION_PRESETS, HumanizationSettings
 from core.handwriting.quality_report import HandwritingQualityReport
 from core.printer.multipass import build_multipass_plan
 from core.security import atomic_write_text
+from core.simulation.simulator import inspect_page_printable_bounds
 from ui.dialogs.confirm_dialog import confirm_destructive_action
 from ui.dialogs.diagram_library_selector_dialog import DiagramLibrarySelectorDialog
 from ui.dialogs.move_to_page_dialog import MoveToPageDialog, prompt_overflow_resolution
@@ -114,11 +115,15 @@ class HandwritingPreviewPage(BasePage):
         svg_btn.setProperty("secondary", True)
         svg_btn.clicked.connect(self._export_svg)
 
-        gcode_btn = QPushButton("G-Code Generator →")
-        gcode_btn.setObjectName("PrimaryButton")
-        gcode_btn.clicked.connect(lambda: self.navigate_requested.emit("gcode_generator"))
+        self.gcode_btn = QPushButton("Approve Preview & Export G-Code →")
+        self.gcode_btn.setObjectName("PrimaryButton")
+        self.gcode_btn.setToolTip(
+            "Explicitly approve the current handwriting preview and proceed to G-code export"
+        )
+        self.gcode_btn.clicked.connect(self.approve_preview_and_proceed)
+        self.approve_btn = self.gcode_btn
 
-        for w in (back_cfg_btn, self.btn_header_full_preview, compare_btn, svg_btn, gcode_btn):
+        for w in (back_cfg_btn, self.btn_header_full_preview, compare_btn, svg_btn, self.gcode_btn):
             self.header_actions.addWidget(w)
 
         # --- Main Two-Zone Split: Center Scrollable Workspace (Left/Center) + Compact Preview Panel (Right) ---
@@ -145,15 +150,19 @@ class HandwritingPreviewPage(BasePage):
         self.stats_label.setWordWrap(True)
         info_grid.addWidget(self.stats_label, 0, 0, 1, 2)
 
+        self.approval_status_lbl = QLabel("Preview Status: Pending Approval")
+        self.approval_status_lbl.setWordWrap(True)
+        info_grid.addWidget(self.approval_status_lbl, 1, 0, 1, 2)
+
         self.sel_info_lbl = QLabel("Selected element: None (click a text block or diagram on page to drag/resize)")
         self.sel_info_lbl.setWordWrap(True)
-        info_grid.addWidget(self.sel_info_lbl, 1, 0, 1, 2)
+        info_grid.addWidget(self.sel_info_lbl, 2, 0, 1, 2)
 
         self.edit_warn_lbl = QLabel("")
         self.edit_warn_lbl.setWordWrap(True)
         self.edit_warn_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
         self.edit_warn_lbl.setVisible(False)
-        info_grid.addWidget(self.edit_warn_lbl, 2, 0, 1, 2)
+        info_grid.addWidget(self.edit_warn_lbl, 3, 0, 1, 2)
 
         edit_btn_row = QHBoxLayout()
         edit_btn_row.setSpacing(6)
@@ -230,7 +239,7 @@ class HandwritingPreviewPage(BasePage):
         ):
             edit_btn_row.addWidget(b)
         edit_btn_row.addStretch()
-        info_grid.addLayout(edit_btn_row, 3, 0, 1, 2)
+        info_grid.addLayout(edit_btn_row, 4, 0, 1, 2)
 
         transfer_btn_row = QHBoxLayout()
         transfer_btn_row.setSpacing(6)
@@ -243,7 +252,7 @@ class HandwritingPreviewPage(BasePage):
         ):
             transfer_btn_row.addWidget(b)
         transfer_btn_row.addStretch()
-        info_grid.addLayout(transfer_btn_row, 4, 0, 1, 2)
+        info_grid.addLayout(transfer_btn_row, 5, 0, 1, 2)
 
         # Categorized Final Review Element Explorer (Paragraphs, Numbered Lists, Tables, Diagrams, Reserved)
         cat_hdr = QHBoxLayout()
@@ -566,6 +575,7 @@ class HandwritingPreviewPage(BasePage):
         doc = ensure_drawing_document(st)
         traj = st.trajectories
         if traj is None or not traj.pages or doc is None or not doc.pages:
+            self.preview_widget.set_plotter_overlay()
             self.preview_widget.set_drawing_page(None, None)
             self.compact_thumbnail.set_page_data(
                 drawing_page=None,
@@ -580,6 +590,7 @@ class HandwritingPreviewPage(BasePage):
             self.quality_summary_lbl.setText("No generation data yet.")
             self.quality_warn_lbl.setText("")
             self.page_spin.setMaximum(1)
+            self._refresh_approval_label()
             self._refresh_inspector_controls()
             return
 
@@ -748,10 +759,86 @@ class HandwritingPreviewPage(BasePage):
         )
         self.apply_humanization_settings(hum)
 
+    def _refresh_approval_label(self) -> None:
+        st = self.container.active_state
+        if st.trajectories is None or not st.trajectories.pages:
+            self.approval_status_lbl.setText("Preview Status: Generate handwriting first before approving.")
+            self.approval_status_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
+            self.gcode_btn.setEnabled(False)
+            return
+        self.gcode_btn.setEnabled(True)
+        if st.preview_approved:
+            self.approval_status_lbl.setText("Preview Status: APPROVED — Ready to export G-code.")
+            self.approval_status_lbl.setStyleSheet("color: #2E7D4F; font-weight: 600;")
+        else:
+            self.approval_status_lbl.setText(
+                "Preview Status: Pending Approval — Inspect boundaries/warnings, then click 'Approve Preview & Export G-Code'."
+            )
+            self.approval_status_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
+
+    def approve_preview(self) -> bool:
+        """Mark the current preview as explicitly approved after checking bounds."""
+        st = self.container.active_state
+        traj = st.trajectories
+        if traj is None or not traj.pages:
+            QMessageBox.warning(self, "No Preview", "Generate a handwriting preview before approving.")
+            return False
+        machine = st.active_machine
+        if machine is not None:
+            enable_mp = getattr(st.gcode_config, "enable_multipass", True)
+            clipped_pages: list[str] = []
+            for p_idx, pg in enumerate(traj.pages):
+                rep = inspect_page_printable_bounds(
+                    pg,
+                    machine,
+                    orientation=st.page_config.orientation,
+                    enable_multipass=enable_mp,
+                )
+                if rep.has_overflow:
+                    clipped_pages.append(
+                        f"Page {p_idx + 1}: {len(rep.out_of_bounds_stroke_indices)} stroke(s) clip printable bounds"
+                    )
+            if clipped_pages:
+                resp = QMessageBox.warning(
+                    self,
+                    "Printable Boundary Warning",
+                    "Some strokes fall outside the printer's safe printable area or sheet:\n• "
+                    + "\n• ".join(clipped_pages)
+                    + "\n\nApprove preview anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if resp != QMessageBox.StandardButton.Yes:
+                    return False
+        st.mark_preview_approved(True)
+        self._refresh_approval_label()
+        self.state_changed.emit()
+        self.status_message.emit("Handwriting preview approved. Ready to export G-code.")
+        return True
+
+    def approve_preview_and_proceed(self) -> None:
+        if self.approve_preview():
+            self.navigate_requested.emit("gcode_generator")
+
     def _refresh_overflow_bar(self) -> None:
         overflows, msg = self.container.active_state.page_config.check_ruled_overflow()
-        self.overflow_bar.setVisible(overflows)
-        self.overflow_lbl.setText(msg)
+        st = self.container.active_state
+        extra_msgs: list[str] = []
+        if overflows and msg:
+            extra_msgs.append(msg)
+        machine = st.active_machine
+        traj = st.trajectories
+        idx = st.selected_page_index
+        if machine is not None and traj is not None and 0 <= idx < len(traj.pages):
+            rep = inspect_page_printable_bounds(
+                traj.pages[idx],
+                machine,
+                orientation=st.page_config.orientation,
+                enable_multipass=getattr(st.gcode_config, "enable_multipass", True),
+            )
+            extra_msgs.extend(rep.warnings)
+        self.overflow_bar.setVisible(bool(extra_msgs))
+        self.overflow_lbl.setText(" | ".join(extra_msgs))
 
     def _fix_reduce_size_for_ruled(self) -> None:
         pc = self.container.active_state.page_config
@@ -1436,7 +1523,39 @@ class HandwritingPreviewPage(BasePage):
         self.pass_view_combo.setVisible(len(page_passes) > 1)
         self.pass_view_combo.blockSignals(False)
 
+        printable_rect = None
+        oob_indices: set[int] = set()
+        thick_note = ""
+        bounds_warn = ""
+        if machine is not None:
+            enable_mp = getattr(st.gcode_config, "enable_multipass", True)
+            rep = inspect_page_printable_bounds(
+                page,
+                machine,
+                orientation=pc.orientation,
+                enable_multipass=enable_mp,
+            )
+            printable_rect = rep.printable_rect_mm
+            oob_indices = set(rep.out_of_bounds_stroke_indices)
+            if rep.warnings:
+                bounds_warn = " | Clipping/Bounds: " + "; ".join(rep.warnings)
+            try:
+                zp = machine.resolve_z_profile(book_thickness_mm=pc.book_thickness_for_page(idx))
+                thick_note = (
+                    f"Book {zp.book_thickness_mm:.1f} mm -> Pen Z{zp.pen_down_z_mm:.2f} / Up Z{zp.pen_up_z_mm:.2f}"
+                )
+            except ValueError as exc:
+                thick_note = f"Z Warning: {exc}"
+        else:
+            thick_note = f"Book {pc.book_thickness_for_page(idx):.1f} mm"
+
         self.preview_widget.set_multipass_overlay(page_passes, None)
+        self.preview_widget.set_plotter_overlay(
+            printable_rect_mm=printable_rect,
+            overflow_stroke_indices=oob_indices,
+            page_number_text=f"Page {idx + 1} of {traj.total_pages}",
+            book_thickness_note=thick_note,
+        )
         self.preview_widget.set_selection(st.selected_element_kind, st.selected_element_id)
         self.preview_widget.set_drawing_page(dpage, page, reset_zoom=reset_zoom)
 
@@ -1454,6 +1573,8 @@ class HandwritingPreviewPage(BasePage):
             selected_page_index=idx,
             selected_element_id=st.selected_element_id,
         )
+        self._refresh_overflow_bar()
+        self._refresh_approval_label()
         self._refresh_inspector_controls()
 
         hum = st.synthesis_config.humanization
@@ -1461,9 +1582,9 @@ class HandwritingPreviewPage(BasePage):
         self.stats_label.setText(
             f"Profile: {traj.profile_name} | {pc.preset} ({page.width_mm:.0f}×{page.height_mm:.0f} mm, "
             f"{pc.orientation.title()}, {'Ruled' if pc.paper_type == 'ruled' else 'Unruled'}){mp_tag} | "
-            f"Cursive: {hum.cursive_connection_pct}% | Scale: {pc.handwriting_scale_pct}% | "
+            f"{thick_note} | Scale: {pc.handwriting_scale_pct}% | "
             f"Pages: {traj.total_pages} | Page {idx + 1} Strokes: {len(page.strokes)} | "
-            f"Path Length: {page.total_writing_length_mm():.1f} mm"
+            f"Path Length: {page.total_writing_length_mm():.1f} mm{bounds_warn}"
         )
         self.doc_info_section.set_summary(f"Page {idx + 1}/{traj.total_pages}")
         self.page_preview_section.set_summary(f"Page {idx + 1}/{traj.total_pages}")

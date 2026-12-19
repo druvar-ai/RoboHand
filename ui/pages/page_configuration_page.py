@@ -107,10 +107,18 @@ class PageConfigurationPage(BasePage):
 
         self.width_spin = self._styled_double_spin(25.0, 600.0, 148.0, " mm")
         self.height_spin = self._styled_double_spin(25.0, 800.0, 210.0, " mm")
-        self.notebook_thickness_spin = self._styled_double_spin(0.0, 80.0, 14.0, " mm")
+        self.notebook_thickness_spin = self._styled_double_spin(0.0, 150.0, 14.0, " mm")
         self.notebook_thickness_spin.setToolTip(
-            "Actual measured notebook thickness for this project/preset (mm).\n"
-            "Used with physical plate & spacer heights to detect required recalibration."
+            "Actual measured book or paper stack thickness (mm) placed on the build plate.\n"
+            "Automatically compensates pen-down and travel Z heights without repeating hardware calibration."
+        )
+        self.page_turn_delta_spin = self._styled_double_spin(-5.0, 5.0, 0.0, " mm/pg")
+        self.page_turn_delta_spin.setDecimals(2)
+        self.page_turn_delta_spin.setSingleStep(0.1)
+        self.page_turn_delta_spin.setToolTip(
+            "Optional change in writing-surface height when turning from one page to the next (mm/page).\n"
+            "Leave at 0.00 mm/pg for loose sheets or symmetrically flat books; set e.g. -0.15 mm/pg "
+            "when turning pages reduces height on the writing side."
         )
 
         orient_row = QHBoxLayout()
@@ -129,7 +137,8 @@ class PageConfigurationPage(BasePage):
         paper_form.addRow("Paper / Notebook Preset:", self.preset_combo)
         paper_form.addRow("Physical Width:", self.width_spin)
         paper_form.addRow("Physical Height:", self.height_spin)
-        paper_form.addRow("Notebook Thickness:", self.notebook_thickness_spin)
+        paper_form.addRow("Book / Page Thickness:", self.notebook_thickness_spin)
+        paper_form.addRow("Page-Turn Height Delta:", self.page_turn_delta_spin)
         paper_form.addRow("Orientation:", orient_row)
         controls_col.addWidget(paper_box)
 
@@ -230,6 +239,8 @@ class PageConfigurationPage(BasePage):
         self.plate_travel_lbl.setWordWrap(True)
         self.passes_status_lbl = QLabel("—")
         self.passes_status_lbl.setWordWrap(True)
+        self.z_effect_lbl = QLabel("—")
+        self.z_effect_lbl.setWordWrap(True)
         self.bed_status_lbl = QLabel("")
         self.bed_status_lbl.setWordWrap(True)
         self.validation_lbl = QLabel("")
@@ -238,7 +249,8 @@ class PageConfigurationPage(BasePage):
         status_form.addRow("Usable Writing Area:", self.usable_area_lbl)
         status_form.addRow("Plate vs. Printer Travel:", self.plate_travel_lbl)
         status_form.addRow("Estimated Passes:", self.passes_status_lbl)
-        status_form.addRow("Calibration / Fit:", self.bed_status_lbl)
+        status_form.addRow("Book Surface Z Effect:", self.z_effect_lbl)
+        status_form.addRow("Printer Printable Fit:", self.bed_status_lbl)
         status_form.addRow("Validation:", self.validation_lbl)
         right_col.addWidget(status_box, 1)
 
@@ -308,6 +320,7 @@ class PageConfigurationPage(BasePage):
             self.unruled_spacing_spin.setValue(cfg.unruled_line_spacing_mm)
             self.scale_spin.setValue(cfg.handwriting_scale_pct)
             self.notebook_thickness_spin.setValue(cfg.notebook_thickness_mm)
+            self.page_turn_delta_spin.setValue(cfg.page_turn_thickness_delta_mm)
         finally:
             self._syncing = False
         self._update_ruled_widget_states()
@@ -415,6 +428,8 @@ class PageConfigurationPage(BasePage):
             base_writing_size_mm=existing.base_writing_size_mm,
             handwriting_scale_pct=self.scale_spin.value(),
             notebook_thickness_mm=self.notebook_thickness_spin.value(),
+            page_turn_thickness_delta_mm=self.page_turn_delta_spin.value(),
+            per_page_thickness_mm=dict(existing.per_page_thickness_mm),
             per_preset_margins=per_map,
             per_preset_thickness_mm=th_map,
             is_confirmed=existing.is_confirmed,
@@ -428,22 +443,18 @@ class PageConfigurationPage(BasePage):
         try:
             cfg = self.build_page_config()
             st.page_config = cfg
+            st.gcode_config.orientation = cfg.orientation
+            st.gcode_config.book_thickness_mm = cfg.book_thickness_mm
+            st.gcode_config.page_turn_thickness_delta_mm = cfg.page_turn_thickness_delta_mm
+            st.gcode_config.per_page_thickness_mm = dict(cfg.per_page_thickness_mm)
             if mark_dirty:
                 st.dirty = True
-                if st.active_machine is not None:
-                    ps = st.active_machine.paper_surface.model_copy(
-                        update={
-                            "notebook_thickness_mm": cfg.notebook_thickness_mm,
-                            "notebook_preset_name": cfg.preset,
-                        }
-                    )
-                    st.active_machine = st.active_machine.model_copy(update={"paper_surface": ps})
-                    st.mark_gcode_outdated("Page configuration or notebook thickness modified.")
+                st.mark_gcode_outdated("Book thickness, orientation, or page configuration modified.")
 
             pw, ph = cfg.effective_dimensions()
             uw, uh = cfg.usable_writing_area()
             self.usable_area_lbl.setText(
-                f"{uw:.1f} × {uh:.1f} mm inside sheet ({pw:.1f} × {ph:.1f} mm)"
+                f"{uw:.1f} × {uh:.1f} mm inside sheet ({pw:.1f} × {ph:.1f} mm, {cfg.orientation.title()})"
             )
 
             machine = st.active_machine
@@ -466,11 +477,27 @@ class PageConfigurationPage(BasePage):
                     )
                     self.passes_status_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
                 else:
-                    self.passes_status_lbl.setText(f"1 Pass — Single-pass compatible")
+                    self.passes_status_lbl.setText("1 Pass — Single-pass compatible")
                     self.passes_status_lbl.setStyleSheet("color: #2E7D4F; font-weight: 600;")
+
+                zp = machine.resolve_z_profile(book_thickness_mm=cfg.book_thickness_for_page(0))
+                delta_txt = (
+                    f" | Page turn: {cfg.page_turn_thickness_delta_mm:+.2f} mm/page"
+                    if abs(cfg.page_turn_thickness_delta_mm) > 1e-6
+                    else ""
+                )
+                self.z_effect_lbl.setText(
+                    f"Book {zp.book_thickness_mm:.1f} mm -> Surface Z {zp.surface_z_mm:.2f} mm | "
+                    f"Pen Down Z{zp.pen_down_z_mm:.2f} / Up Z{zp.pen_up_z_mm:.2f} / Safe Z{zp.safe_travel_z_mm:.2f} mm "
+                    f"(Nozzle clearance: {zp.nozzle_clearance_mm:.1f} mm{delta_txt})"
+                )
+                self.z_effect_lbl.setStyleSheet("color: #2E7D4F; font-weight: 600;")
             else:
                 self.plate_travel_lbl.setText("No active machine profile selected.")
                 self.passes_status_lbl.setText("1 Pass (unverified machine)")
+                self.z_effect_lbl.setText(
+                    f"Book thickness: {cfg.book_thickness_mm:.1f} mm (no machine Z profile active)."
+                )
 
             self.preview_widget.set_config(
                 cfg,
@@ -481,12 +508,14 @@ class PageConfigurationPage(BasePage):
                 pass_count=pass_cnt,
             )
 
-            bed_warn = check_printer_bed_warning(self.container, cfg)
+            bed_warn = check_printer_bed_warning(self.container, cfg, include_calibration_notice=False)
             if bed_warn:
                 self.bed_status_lbl.setText(bed_warn)
                 self.bed_status_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
             else:
-                self.bed_status_lbl.setText("Calibrated bounds verified for active sheet.")
+                self.bed_status_lbl.setText(
+                    "Sheet fits active printable area; Z offset compensated automatically from persistent profile."
+                )
                 self.bed_status_lbl.setStyleSheet("color: #2E7D4F; font-weight: 600;")
 
             overflows, ruled_msg = cfg.check_ruled_overflow()
@@ -494,11 +523,12 @@ class PageConfigurationPage(BasePage):
                 self.validation_lbl.setText(f"Notice: {ruled_msg}")
                 self.validation_lbl.setStyleSheet("color: #9A6820; font-weight: 600;")
             else:
-                self.validation_lbl.setText("Valid configuration ready for confirmation.")
+                self.validation_lbl.setText("Valid configuration ready to generate handwriting preview.")
                 self.validation_lbl.setStyleSheet("color: #2E7D4F; font-weight: 600;")
             self.generate_btn.setEnabled(True)
         except Exception as exc:
-            self.usable_area_lbl.setText("Invalid margins or dimensions")
+            self.usable_area_lbl.setText("Invalid margins, dimensions, or book thickness")
+            self.z_effect_lbl.setText("")
             self.bed_status_lbl.setText("")
             self.validation_lbl.setText(f"Configuration error: {exc}")
             self.validation_lbl.setStyleSheet("color: #B93838; font-weight: 600;")

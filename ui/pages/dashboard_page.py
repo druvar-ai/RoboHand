@@ -28,27 +28,29 @@ class DashboardPage(BasePage):
         cards_row = QHBoxLayout()
         self.project_card = self._make_card("Active Project", "Unsaved Workspace")
         self.profile_card = self._make_card("Handwriting Profile", "Parametric Default")
-        self.machine_card = self._make_card("Target Printer", "Uncalibrated")
+        self.machine_card = self._make_card("Persistent Printer Profile", "Anycubic Kobra 2 Neo")
         self.ml_card = self._make_card("Synthesis Engine", "Geometry + Optional PyTorch")
         for box, _ in (self.project_card, self.profile_card, self.machine_card, self.ml_card):
             cards_row.addWidget(box, 1)
         self.root_layout.addLayout(cards_row)
 
-        # Quick workflow navigation
-        actions_box = QGroupBox("End-to-End Workflow")
+        # Quick workflow navigation (Normal plotting flow only; hardware config separated)
+        actions_box = QGroupBox("Normal Plotting Workflow")
         actions_row = QHBoxLayout(actions_box)
         steps = [
-            ("1. Upload & Clean Red Ink", "red_ink"),
-            ("2. Analyze Sample", "sample_analysis"),
-            ("3. Import Document", "document_import"),
-            ("4. Edit & Synthesize Text", "text_editor"),
-            ("5. Calibrate Printer", "calibration"),
-            ("6. Simulate & Export G-Code", "gcode_simulator"),
+            ("1. Import / Enter Content", "document_import"),
+            ("2. Text Editor", "text_editor"),
+            ("3. Thickness & Orientation", "page_config"),
+            ("4. Preview & Approve", "handwriting_preview"),
+            ("5. Export G-Code", "gcode_generator"),
         ]
         for label, target in steps:
             btn = QPushButton(label)
             btn.clicked.connect(lambda _=False, t=target: self.navigate_requested.emit(t))
             actions_row.addWidget(btn)
+        setup_btn = QPushButton("Hardware Profile (Configure Once)")
+        setup_btn.clicked.connect(lambda: self.navigate_requested.emit("printer_config"))
+        actions_row.addWidget(setup_btn)
         self.root_layout.addWidget(actions_box)
 
         # Recent print jobs
@@ -87,10 +89,11 @@ class DashboardPage(BasePage):
             self.profile_card[1].setText("Parametric Vector Default\n(Upload sample for personal style)")
 
         if st.active_machine:
-            cal = "CALIBRATED" if st.active_machine.is_calibrated else "UNCALIBRATED"
+            m = st.active_machine
+            v_status = "Verified" if m.vertical_offset_verified else "Default Estimate"
             self.machine_card[1].setText(
-                f"{st.active_machine.model_name}\n"
-                f"Status: {cal} | Bed: {st.active_machine.bed_width_mm:.0f}x{st.active_machine.bed_depth_mm:.0f} mm"
+                f"{m.model_name}\n"
+                f"Pen Offset Z: {m.pen_offset_z_mm:+.1f} mm ({v_status}) | Pause: {m.pause_command}"
             )
 
         ml_ready = self.container.ml_pipeline.is_neural_model_ready

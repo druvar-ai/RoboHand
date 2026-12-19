@@ -30,10 +30,10 @@ HandWrite Studio is a local, offline-first Windows desktop application built wit
 - **Red Ink Removal Engine (OpenCV):** Detects red ticks, crosses, signatures, faded red ink, and annotations using HSV wraparound + Lab `a*` chroma analysis while protecting original black/blue handwriting and flagging uncertain overlaps for interactive editing.
 - **Multi-Sample Handwriting Profile Learning (`core/handwriting/sample_collection.py`, `aggregator.py`):** Upload up to **7** handwriting images (`.jpg`, `.jpeg`, `.png`, `.tiff`, `.bmp`), rotate/crop/reorder/replace/exclude individual samples, extract centerline topology & character variants, and consolidate into one robust confidence-weighted profile with an honest character/ligature coverage report.
 - **Natural Word-Level Cursive Synthesis & Humanization (`core/handwriting/cursive.py`, `synthesizer.py`, `quality_report.py`):** Chains compatible letters into continuous pen-down strokes with smooth cubic Bézier connections and observed ligature transitions while preserving pen lifts at capitals, punctuation, and word gaps; includes 12 live debounced sliders, starting presets (`Faithful to Sample`, `Natural Cursive`, `More Expressive`), SQLite custom style save/load, quality evaluation metrics, and side-by-side sample comparison.
-- **Anycubic Kobra 2 Neo Pen-Plotter Safety, 0°C Heaters & Slicer Compatibility (`core/printer/paper_surface_calibration.py`, `core/gcode/compatibility.py`):**
-  - Strictly enforces **0°C** nozzle and bed heaters (`M104 S0`, `M140 S0`; zero `M109`/`M190` or `S > 0`).
-  - Requires at least **10.0 mm** nozzle-to-paper vertical clearance while pen contacts paper, checks full tool/nozzle/pen XY/Z collision envelopes against bed travel and raised obstacles (`RaisedObstacle` / clips), and supports variable **Notebook Thickness** per project and preset (`Record Notebook`, `Assignment Notebook`, `Compact Notebook (170x300)`, `Custom`).
-  - Separates bare-bed homing/auto-leveling (`G28`/`G29`) from raised-notebook startup/shutdown (no `G28 Z` when a notebook is installed, shutdown preserves coordinate reference), enforces an **8-step Pen and Nozzle Calibration** wizard (`ui/dialogs/paper_surface_wizard.py`) and mandatory preflight checklist, and provides separate export targets (`Native Pen Plotter G-code` vs annotated `Inspection & Preview Export`) with a **Compat Report** comparing slicer 3D-print preview requirements vs plotter firmware execution without fake extrusion `E` or heating.
+- **Anycubic Kobra 2 Neo Pen-Plotter Hardware Offsets, Manual Calibration & G-Code Safety (`core/geometry/transforms.py`, `core/printer/paper_surface_calibration.py`, `core/gcode/validator.py`, `core/gcode/compatibility.py`):**
+  - Uses explicit signed pen-to-nozzle offsets (`pen_tip = nozzle + offset`; nominal `+65.0 mm X`, `0.0 mm Y`, `-10.0 mm Z`) in one authoritative coordinate transformation layer (`carriage = pen_target - offset`) keeping the nozzle >= 10 mm clear above the notebook during pen contact.
+  - Emits XYZ-only pen-plotter G-code with **zero heating commands** (no `M104`/`M109`/`M140`/`M190`), **zero extrusion** (`E`), and **zero automatic probing** (`G29`/`M420`), enforcing a 10-point safety check (`validate_export_readiness`) and multi-pass 2-second boundary pause (`G4 P2000`) + manual repositioning checkpoints (`M0`/`M25` or `SEPARATE_FILES`).
+  - Replaces mandatory inductive Z-probing with a dedicated **Manual Calibration** page (`ui/pages/calibration_page.py`), Redesigned **Printer Configuration** delta view, and support for Record (`173×210 mm`), Assignment (`185×310 mm`), and arbitrary Custom notebook dimensions.
 
 ---
 
@@ -81,4 +81,5 @@ powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1
 
 - [Architecture Guide](docs/ARCHITECTURE.md)
 - [Anycubic Kobra 2 Neo Calibration Guide](docs/CALIBRATION_GUIDE.md)
+- [G-Code & Hardware Safety Guide](docs/GCODE_SAFETY.md)
 - [Development Progress](docs/DEVELOPMENT_PROGRESS.md)

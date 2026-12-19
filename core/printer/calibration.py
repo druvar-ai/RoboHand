@@ -1,4 +1,4 @@
-"""Printer calibration G-code snippet generators and verification workflow."""
+"""Printer calibration G-code snippet generators, manual test positions, and verification workflow."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from core.exceptions import MachineConfigError
+from core.geometry.transforms import (
+    OFFSET_CONVENTION,
+    paper_footprint_nozzle_bounds,
+    paper_to_machine_point,
+)
 from core.printer.machine_profile import MachineProfile
 
 
@@ -20,10 +25,119 @@ class CalibrationOperationResult:
 
 
 class CalibrationService:
-    """Generates safe, non-destructive calibration test G-code for Anycubic Kobra 2 Neo.
+    """Generates safe, XYZ-only manual calibration test G-code for Anycubic Kobra 2 Neo.
 
-    Never emits firmware-overwriting commands (M500, M851, heating, or extrusion).
+    Never emits heating commands (M104/M109/M140/M190), automatic Z-probing (G29/M420),
+    extrusion (E), or firmware-overwriting commands (M500/M851).
     """
+
+    def generate_manual_test_position(
+        self,
+        machine: MachineProfile,
+        position: Literal[
+            "paper_origin",
+            "paper_center",
+            "perimeter_corners",
+            "pen_up_clearance",
+            "pen_contact_jog",
+            "safe_small_pattern",
+            "pause_resume_test",
+        ],
+        *,
+        target_z_mm: float | None = None,
+    ) -> CalibrationOperationResult:
+        """Unified manual test-position dispatcher using signed pen offsets (carriage = pen - offset)."""
+        if machine.pen_offset_z_mm > 0.0:
+            raise MachineConfigError(
+                f"Unsafe pen Z offset ({machine.pen_offset_z_mm:+.2f} mm): pen must extend below nozzle (negative offset)."
+            )
+        if position == "paper_origin":
+            return self.generate_origin_check(machine)
+        if position == "paper_center":
+            return self.generate_z_pen_test(machine, test_contact=False)
+        if position == "perimeter_corners":
+            return self.generate_xy_boundary_test(machine)
+        if position == "pen_up_clearance":
+            return self.generate_pen_up_clearance_check(
+                machine,
+                pen_contact_z_mm=machine.effective_z_pen_down(),
+                pen_up_z_mm=machine.effective_z_pen_up(),
+                safe_travel_z_mm=machine.effective_safe_z(),
+            )
+        if position == "pen_contact_jog":
+            z_tgt = target_z_mm if target_z_mm is not None else machine.effective_z_pen_down()
+            ps = machine.paper_surface
+            return self.generate_pen_contact_jog_move(
+                machine,
+                target_z_mm=z_tgt,
+                measured_surface_z_mm=ps.measured_paper_surface_z_mm or (
+                    machine.paper_surface_reference_mm + ps.notebook_thickness_mm
+                ),
+                pen_tip_offset_mm=abs(machine.pen_offset_z_mm),
+                pen_mount_type=ps.pen_mount_type,
+                max_compression_mm=ps.max_pen_compression_mm,
+            )
+        if position == "pause_resume_test":
+            return self.generate_pause_resume_test(machine)
+        return self.generate_safe_small_calibration_pattern(machine)
+
+    def generate_pause_resume_test(
+        self,
+        machine: MachineProfile,
+        *,
+        pause_command: Literal["M25", "M0", "SEPARATE_FILES"] | None = None,
+    ) -> CalibrationOperationResult:
+        """Generate a short test script verifying firmware pause/resume and absolute coordinate retention."""
+        zp = machine.resolve_z_profile(book_thickness_mm=0.0)
+        z_down, z_up, z_safe = zp.pen_down_z_mm, zp.pen_up_z_mm, zp.safe_travel_z_mm
+        ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
+        cx, cy = (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5
+        x0, x1 = max(ux0 + 5.0, cx - 10.0), min(ux1 - 5.0, cx + 10.0)
+        y1 = max(uy0 + 5.0, cy - 10.0)
+        y2 = min(uy1 - 5.0, cy + 10.0)
+        cmd_mode = pause_command or machine.pause_command
+        test_pause_cmd = cmd_mode if cmd_mode in {"M25", "M0"} else "M25"
+        write_f = min(machine.writing_speed_mm_min, 900.0)
+
+        lines = [
+            "; HandWrite Studio - One-Time Firmware Pause/Resume Verification Test (Blank Sheet Only)",
+            f"; Configured Mode: {cmd_mode} | Testing Command: {test_pause_cmd}",
+            "; Do NOT assume M0 is supported on Anycubic Kobra 2 Neo without confirming this physical test.",
+            "G21",
+            "G90",
+            f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f} ; Safe clearance before rapid XY",
+            f"G0 X{x0:.3f} Y{y1:.3f} F{machine.travel_speed_mm_min:.0f}",
+            f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
+            f"G1 Z{z_down:.3f} F{min(machine.z_speed_mm_min, 300.0):.0f} ; Segment 1 before pause",
+            f"G1 X{x1:.3f} Y{y1:.3f} F{write_f:.0f}",
+            f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f} ; Lift pen clear before parking",
+            f"G0 X{ux0:.3f} Y{uy1:.3f} F{machine.travel_speed_mm_min:.0f} ; Move to safe park position",
+            "M400 ; Drain motion planner",
+            f"M117 Pause test ({test_pause_cmd}) - Resume to draw Mark 2",
+            f"{test_pause_cmd} ; Firmware pause under verification",
+            "G21 ; Re-assert mm units after resume",
+            "G90 ; Re-assert absolute coordinates after resume",
+            f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f} ; Safe Z clearance before XY return",
+            f"G0 X{x0:.3f} Y{y2:.3f} F{machine.travel_speed_mm_min:.0f} ; Return to aligned X={x0:.3f}",
+            f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
+            f"G1 Z{z_down:.3f} F{min(machine.z_speed_mm_min, 300.0):.0f} ; Segment 2 after resume",
+            f"G1 X{x1:.3f} Y{y2:.3f} F{write_f:.0f}",
+            f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}",
+            "M400",
+        ]
+        return CalibrationOperationResult(
+            operation_name=f"Pause/Resume Firmware Test ({test_pause_cmd})",
+            description=(
+                f"Draws Mark 1, lifts pen, parks safely, executes {test_pause_cmd}, "
+                "and draws parallel Mark 2 upon resume to confirm zero X/Y/Z drift."
+            ),
+            gcode_text="\n".join(lines) + "\n",
+            safety_notes=[
+                "Run on scrap paper taped to the bare bed first.",
+                f"Confirm the printer actually pauses cleanly at '{test_pause_cmd}', displays LCD prompt, and resumes without losing XY alignment between Mark 1 and Mark 2.",
+                "If pause hangs or ignores M0, test M25 (SD pause) or keep Pause Mode set to SEPARATE_FILES.",
+            ],
+        )
 
     def generate_home_axes(
         self,
@@ -42,9 +156,8 @@ class CalibrationService:
             )
         z_safe = machine.effective_safe_z()
         lines = [
-            "; Calibration Step 1: Bare-Bed Home Axes (Notebook Removed)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Calibration Step: Bare-Bed Home Axes (Notebook Confirmed Removed)",
+            "; Heaters NOT commanded (0C ambient); Inductive probing disabled",
             "G21 ; Millimeters",
             "G90 ; Absolute positioning",
             f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f} ; Ensure clearance first",
@@ -56,9 +169,8 @@ class CalibrationService:
             description="Safely homes X, Y, and Z axes on an empty bed and raises carriage to Safe Z.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Remove the notebook and writing material before bare-bed Z homing and auto-leveling.",
-                "Confirm the mounted pen tip does not strike the bed or obstruct the inductive Z probe.",
-                "Does NOT modify firmware Z-offset (M851) or EEPROM (M500).",
+                "Remove the notebook and writing material before bare-bed Z homing.",
+                "Does NOT issue G29 auto-leveling, heating (M104/M140), or EEPROM writes (M500/M851).",
             ],
         )
 
@@ -70,30 +182,31 @@ class CalibrationService:
         include_auto_level: bool = False,
         loading_clearance_mm: float = 45.0,
     ) -> CalibrationOperationResult:
-        """Wizard Step 2: Bare-bed homing and optional inductive auto-leveling with strict notebook block."""
+        """Optional bare-bed homing helper with strict notebook block; never forces G29 auto-leveling."""
         if not notebook_removed_confirmed:
             raise MachineConfigError(
                 "BLOCKED: Remove the notebook and writing material before bare-bed Z homing and auto-leveling."
             )
+        if include_auto_level:
+            raise MachineConfigError(
+                "BLOCKED: Automatic bed probing (G29) is disabled in manual pen-plotter mode."
+            )
         lift_z = max(machine.effective_safe_z(), loading_clearance_mm)
         lines = [
-            "; Paper Surface Wizard Step 2: Bare-Bed Reference Home & Auto-Level",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Preparation: Clear-Bed Reference Home (No Auto-Level)",
+            "; Heaters NOT commanded (0C ambient)",
             "G21 ; Millimeters",
             "G90 ; Absolute positioning",
-            "G28 X Y Z ; Establish bare-bed X/Y/Z reference (bed confirmed clear)",
+            "G28 X Y Z ; Establish bare-bed X/Y/Z reference (bed confirmed empty)",
+            f"G0 Z{lift_z:.3f} F{machine.z_speed_mm_min:.0f} ; Raise high for safe notebook loading",
         ]
-        if include_auto_level:
-            lines.append("G29 ; Bare-bed inductive probe leveling (ONLY permitted with bed empty)")
-        lines.append(f"G0 Z{lift_z:.3f} F{machine.z_speed_mm_min:.0f} ; Raise high for safe notebook loading")
         return CalibrationOperationResult(
-            operation_name="Bare-Bed Home & Level",
-            description="Establishes the bare-bed Z reference and lifts carriage to load plate/notebook safely.",
+            operation_name="Clear-Bed Reference Home",
+            description="Establishes empty-bed reference (optional) and lifts carriage cleanly for notebook loading.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Do NOT run G28 Z or G29 auto-leveling with the notebook installed.",
-                f"Carriage lifts to Z={lift_z:.1f} mm after homing so notebook and plate can be placed safely.",
+                "Do NOT run G28 Z with the notebook installed.",
+                f"Carriage lifts to Z={lift_z:.1f} mm before loading notebook/plate.",
             ],
         )
 
@@ -105,28 +218,26 @@ class CalibrationService:
         x_mm: float | None = None,
         y_mm: float | None = None,
     ) -> CalibrationOperationResult:
-        """Wizard Step 3: Move above notebook at generous clearance without G28 Z so operator measures surface height."""
+        """Move above notebook center at generous clearance without G28 Z so operator measures paper surface height."""
         ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
         tx = x_mm if x_mm is not None else (ux0 + ux1) * 0.5
         ty = y_mm if y_mm is not None else (uy0 + uy1) * 0.5
         safe_approach = min(machine.max_z_mm - 5.0, max(machine.effective_safe_z(), estimated_stack_mm + 20.0))
         lines = [
-            "; Paper Surface Wizard Step 3: Surface Height Approach (NO G28 Z)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Step: Surface Height Approach (NO G28 Z, NO heaters)",
             "G21",
             "G90",
             f"G0 Z{safe_approach:.3f} F{machine.z_speed_mm_min:.0f} ; Approach high above estimated {estimated_stack_mm:.1f} mm stack",
-            f"G0 X{tx:.3f} Y{ty:.3f} F{machine.travel_speed_mm_min:.0f} ; Move over center of notebook",
-            "M0 ; Measure actual paper surface height relative to established bare-bed Z reference",
+            f"G0 X{tx:.3f} Y{ty:.3f} F{machine.travel_speed_mm_min:.0f} ; Position above notebook surface",
+            "M0 ; Measure paper surface height and enter value in Manual Calibration",
         ]
         return CalibrationOperationResult(
             operation_name="Measure Paper Surface Z",
-            description="Positions head safely above installed plate/notebook to measure actual surface height.",
+            description="Positions carriage high above installed plate/notebook to measure surface reference.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Never issue G28 Z during this step.",
-                "Record total measured height (plate + spacer + mount + notebook) on the Paper Surface wizard.",
+                "Never issue G28 Z while notebook is installed.",
+                "Record measured surface reference + notebook thickness in Manual Calibration.",
             ],
         )
 
@@ -136,11 +247,11 @@ class CalibrationService:
         *,
         target_z_mm: float,
         measured_surface_z_mm: float,
-        pen_tip_offset_mm: float = 0.0,
+        pen_tip_offset_mm: float = 10.0,
         pen_mount_type: Literal["spring_loaded", "rigid"] = "spring_loaded",
         max_compression_mm: float = 1.5,
     ) -> CalibrationOperationResult:
-        """Wizard Step 4: Low-force Z jog to calibrate exact paper contact within mechanical mount limits."""
+        """Low-force Z jog to verify exact paper contact within mechanical and >=10mm nozzle limits."""
         allowance = 0.25 if pen_mount_type == "rigid" else max_compression_mm
         safe_floor = measured_surface_z_mm + pen_tip_offset_mm - allowance
         if target_z_mm < safe_floor - 0.01:
@@ -148,29 +259,41 @@ class CalibrationService:
                 f"Blocked unsafe jog Z={target_z_mm:.2f} mm: would force {pen_mount_type} pen past "
                 f"safe floor {safe_floor:.2f} mm into paper/bed."
             )
-        ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
-        cx, cy = (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5
+        center_nozzle = paper_to_machine_point(
+            machine.paper_width_mm * 0.5,
+            machine.paper_height_mm * 0.5,
+            paper_width_mm=machine.paper_width_mm,
+            paper_height_mm=machine.paper_height_mm,
+            origin_x_mm=machine.origin_x_mm,
+            origin_y_mm=machine.origin_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+        )
+        if not machine.is_point_within_usable_bounds(center_nozzle.x, center_nozzle.y):
+            ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
+            cx, cy = (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5
+        else:
+            cx, cy = center_nozzle.x, center_nozzle.y
+
         approach_z = min(machine.max_z_mm, target_z_mm + 8.0)
         slow_z_f = min(machine.z_speed_mm_min, 240.0)
         lines = [
-            "; Paper Surface Wizard Step 4: Low-Force Pen Contact Calibration (NO G28 Z)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Test: Low-Force Pen Contact Check (XYZ only, NO heaters)",
             "G21",
             "G90",
             f"G0 Z{approach_z:.3f} F{machine.z_speed_mm_min:.0f}",
             f"G0 X{cx:.3f} Y{cy:.3f} F{machine.travel_speed_mm_min:.0f}",
-            f"G1 Z{target_z_mm:.3f} F{slow_z_f:.0f} ; Slow controlled lower to test paper kiss contact",
-            "M0 ; Inspect pen contact/spring compression; jog up/down cleanly until ideal",
+            f"G1 Z{target_z_mm:.3f} F{slow_z_f:.0f} ; Slow controlled lower to test paper contact",
+            "M0 ; Inspect pen contact & confirm nozzle remains >= 10 mm above notebook",
             f"G0 Z{approach_z:.3f} F{machine.z_speed_mm_min:.0f}",
         ]
         return CalibrationOperationResult(
             operation_name="Low-Force Pen Contact Test",
-            description="Slowly lowers pen at <=240 mm/min to verify paper contact without crushing mount.",
+            description="Slowly lowers carriage at <=240 mm/min so pen contacts paper cleanly without forcing mount.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                f"Safe mechanical floor enforced: Z >= {safe_floor:.2f} mm ({pen_mount_type}).",
-                "Watch closely at paper contact; keep hand near power switch on initial touch.",
+                f"Safe mechanical floor enforced: carriage Z >= {safe_floor:.2f} mm ({pen_mount_type}).",
+                "Confirm nozzle tip remains >= 10 mm clear of notebook at contact.",
             ],
         )
 
@@ -182,27 +305,29 @@ class CalibrationService:
         pen_up_z_mm: float,
         safe_travel_z_mm: float,
     ) -> CalibrationOperationResult:
-        """Wizard Step 5: Safe non-writing clearance dry run over paper perimeter at Pen-Up Z."""
+        """Safe non-writing clearance dry run over paper perimeter at Pen-Up Z (using signed offsets)."""
         if pen_up_z_mm < pen_contact_z_mm + 2.0:
             raise MachineConfigError(
                 f"Pen-Up Z ({pen_up_z_mm:.2f} mm) must clear Pen Contact ({pen_contact_z_mm:.2f} mm) by >= 2.0 mm."
             )
         if safe_travel_z_mm < pen_up_z_mm:
             raise MachineConfigError("Safe travel Z must be >= Pen-Up Z.")
-        fits, msg = machine.paper_fits_usable_area()
+        fits, _ = machine.paper_fits_usable_area()
         ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
         if fits:
-            x0 = machine.origin_x_mm + machine.pen_offset_x_mm
-            y0 = machine.origin_y_mm + machine.pen_offset_y_mm
-            x1 = min(ux1, x0 + machine.paper_width_mm)
-            y1 = min(uy1, y0 + machine.paper_height_mm)
+            x0, y0, x1, y1 = paper_footprint_nozzle_bounds(
+                paper_width_mm=machine.paper_width_mm,
+                paper_height_mm=machine.paper_height_mm,
+                origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+                origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+                pen_offset_x_mm=machine.pen_offset_x_mm,
+                pen_offset_y_mm=machine.pen_offset_y_mm,
+            )
         else:
             x0, y0, x1, y1 = ux0 + 10.0, uy0 + 10.0, ux1 - 10.0, uy1 - 10.0
 
         lines = [
-            "; Paper Surface Wizard Step 5: Non-Writing Pen-Up Clearance Test (NO G28 Z)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Test: Non-Writing Pen-Up Clearance Perimeter (XYZ only, NO heaters)",
             "G21",
             "G90",
             f"G0 Z{safe_travel_z_mm:.3f} F{machine.z_speed_mm_min:.0f}",
@@ -216,10 +341,10 @@ class CalibrationService:
         ]
         return CalibrationOperationResult(
             operation_name="Pen-Up & Clip Clearance Dry Run",
-            description="Traces perimeter at calibrated Pen-Up Z without touching the notebook.",
+            description="Traces paper perimeter at Pen-Up Z using signed nozzle carriage transforms.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Confirm the pen tip clears the notebook, spine, tape, and all binder clips at all 4 corners.",
+                "Confirm BOTH the pen tip AND side-mounted nozzle clear notebook, spine, and clips at all 4 corners.",
             ],
         )
 
@@ -227,7 +352,7 @@ class CalibrationService:
         self,
         machine: MachineProfile,
     ) -> CalibrationOperationResult:
-        """Final physical test step: small 30x30mm square using calibrated paper-surface Z and NO G28 Z."""
+        """Compact 30x30mm test box using calibrated Z + signed XY transforms (no G28 Z, no heaters)."""
         ps = machine.paper_surface
         ok, errs = ps.validate_calibration_state(
             max_z_mm=machine.max_z_mm,
@@ -236,8 +361,8 @@ class CalibrationService:
         if not ok:
             raise MachineConfigError("; ".join(errs))
 
-        z_down = ps.to_machine_z(0.0, max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm)
-        z_up = ps.to_machine_z(ps.pen_up_clearance_mm, max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm)
+        z_down = machine.effective_z_pen_down()
+        z_up = machine.effective_z_pen_up()
         z_safe = machine.effective_safe_z()
         ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
         cx, cy = (ux0 + ux1) * 0.5, (uy0 + uy1) * 0.5
@@ -246,7 +371,7 @@ class CalibrationService:
         write_f = min(machine.writing_speed_mm_min, 1200.0)
 
         lines = [
-            "; HandWrite Studio - Small Safe Calibration Pattern (30x30 mm)",
+            "; HandWrite Studio - Small Safe Calibration Pattern (30x30 mm, XYZ only)",
             *machine.startup_sequence_for_job(decimal_places=3),
             f"G0 X{x0:.3f} Y{y0:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G1 Z{z_down:.3f} F{min(machine.z_speed_mm_min, 300.0):.0f}",
@@ -259,7 +384,7 @@ class CalibrationService:
         ]
         return CalibrationOperationResult(
             operation_name="Small Safe Calibration Pattern",
-            description="Draws a compact 30x30 mm test box at calibrated paper-surface Z height.",
+            description="Draws a compact 30x30 mm test box at manually calibrated Z height.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
                 f"Uses calibrated Z_down={z_down:.3f} mm, Z_up={z_up:.3f} mm, Z_safe={z_safe:.3f} mm.",
@@ -268,33 +393,42 @@ class CalibrationService:
         )
 
     def generate_origin_check(self, machine: MachineProfile) -> CalibrationOperationResult:
-        ox = machine.origin_x_mm + machine.pen_offset_x_mm
-        oy = machine.origin_y_mm + machine.pen_offset_y_mm
-        if not machine.is_point_within_usable_bounds(ox, oy):
+        nozzle_pt = paper_to_machine_point(
+            0.0,
+            machine.paper_height_mm,
+            paper_width_mm=machine.paper_width_mm,
+            paper_height_mm=machine.paper_height_mm,
+            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+        )
+        if not machine.is_point_within_usable_bounds(nozzle_pt.x, nozzle_pt.y):
             raise MachineConfigError(
-                f"Configured origin ({ox:.2f}, {oy:.2f}) falls outside usable bounds."
+                f"Transformed nozzle carriage origin ({nozzle_pt.x:.2f}, {nozzle_pt.y:.2f}) falls outside usable bounds "
+                f"X[{machine.usable_min_x_mm:.1f}, {machine.usable_max_x_mm:.1f}] "
+                f"Y[{machine.usable_min_y_mm:.1f}, {machine.usable_max_y_mm:.1f}]."
             )
         z_safe = machine.effective_safe_z()
         z_up = machine.effective_z_pen_up()
         lines = [
-            "; Calibration Step 2: Move to Paper XY Origin (Pen Up)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            f"; Manual Calibration Test: Move Pen Tip to Paper Origin (offset {OFFSET_CONVENTION})",
+            "; Heaters NOT commanded (0C ambient)",
             "G21",
             "G90",
             f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}",
-            f"G0 X{ox:.3f} Y{oy:.3f} F{machine.travel_speed_mm_min:.0f}",
+            f"G0 X{nozzle_pt.x:.3f} Y{nozzle_pt.y:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
             "M0 ; Inspect pen tip alignment with paper bottom-left corner",
             f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}",
         ]
         return CalibrationOperationResult(
             operation_name="Verify XY Origin",
-            description="Moves the pen tip above the configured paper corner origin at pen-up Z.",
+            description="Moves nozzle carriage so the side-mounted pen tip hovers over paper front-left corner.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Verify the pen tip sits directly above the bottom-left corner of your paper.",
-                "Adjust origin_x_mm / origin_y_mm or pen_offset_x_mm / pen_offset_y_mm if offset.",
+                f"Commanded nozzle XY=({nozzle_pt.x:.2f}, {nozzle_pt.y:.2f}) places pen tip at ({machine.origin_x_mm + machine.paper_start_x_mm:.2f}, {machine.origin_y_mm + machine.paper_start_y_mm:.2f}).",
+                "Verify the pen tip sits over paper front-left corner and the nozzle stays clear of the paper/clips.",
             ],
         )
 
@@ -302,16 +436,19 @@ class CalibrationService:
         fits, msg = machine.paper_fits_usable_area()
         if not fits:
             raise MachineConfigError(msg)
-        x0 = machine.origin_x_mm + machine.pen_offset_x_mm
-        y0 = machine.origin_y_mm + machine.pen_offset_y_mm
-        x1 = x0 + machine.paper_width_mm
-        y1 = y0 + machine.paper_height_mm
+        x0, y0, x1, y1 = paper_footprint_nozzle_bounds(
+            paper_width_mm=machine.paper_width_mm,
+            paper_height_mm=machine.paper_height_mm,
+            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+        )
         z_safe = machine.effective_safe_z()
         z_up = machine.effective_z_pen_up()
         lines = [
-            "; Calibration Step 3: Dry-Run Paper Perimeter (Pen Up)",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Test: Dry-Run Paper Perimeter (Pen Up, Signed Offsets)",
+            "; Heaters NOT commanded (0C ambient)",
             "G21",
             "G90",
             f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}",
@@ -325,10 +462,10 @@ class CalibrationService:
         ]
         return CalibrationOperationResult(
             operation_name="Test XY Movement",
-            description="Traces the configured paper perimeter at Pen-Up Z without touching paper.",
+            description="Traces paper perimeter with pen tip at Pen-Up Z via transformed nozzle coordinates.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Watch for binder clips or paper tape interference at all four corners.",
+                "Verify pen stays inside paper perimeter and nozzle carriage stays within bed limits.",
             ],
         )
 
@@ -338,41 +475,49 @@ class CalibrationService:
         *,
         test_contact: bool = False,
     ) -> CalibrationOperationResult:
-        cx = machine.origin_x_mm + machine.pen_offset_x_mm + machine.paper_width_mm * 0.5
-        cy = machine.origin_y_mm + machine.pen_offset_y_mm + machine.paper_height_mm * 0.5
-        if not machine.is_point_within_usable_bounds(cx, cy):
-            raise MachineConfigError("Paper center is outside usable machine bounds.")
+        nozzle_center = paper_to_machine_point(
+            machine.paper_width_mm * 0.5,
+            machine.paper_height_mm * 0.5,
+            paper_width_mm=machine.paper_width_mm,
+            paper_height_mm=machine.paper_height_mm,
+            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+        )
+        if not machine.is_point_within_usable_bounds(nozzle_center.x, nozzle_center.y):
+            raise MachineConfigError(
+                f"Transformed paper center ({nozzle_center.x:.2f}, {nozzle_center.y:.2f}) is outside usable bounds."
+            )
 
         z_down = machine.effective_z_pen_down()
         z_up = machine.effective_z_pen_up()
         z_safe = machine.effective_safe_z()
         lines = [
-            "; Calibration Step 4/5/6: Z Pen-Up / Pen-Down Contact Check",
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+            "; Manual Calibration Test: Z Pen-Up / Pen-Down Contact Check (XYZ only, NO heaters)",
             "G21",
             "G90",
             f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}",
-            f"G0 X{cx:.3f} Y{cy:.3f} F{machine.travel_speed_mm_min:.0f}",
+            f"G0 X{nozzle_center.x:.3f} Y{nozzle_center.y:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
         ]
         if test_contact:
             lines.extend(
                 [
                     "M0 ; Confirm pen clears paper at Pen-Up Z before lowering",
-                    f"G1 Z{z_down:.3f} F{machine.z_speed_mm_min:.0f} ; Lower to Pen-Down Z",
-                    "M0 ; Inspect paper contact and spring pressure",
+                    f"G1 Z{z_down:.3f} F{min(machine.z_speed_mm_min, 300.0):.0f} ; Lower slowly to Pen-Down Z",
+                    "M0 ; Inspect paper contact and verify >= 10 mm nozzle clearance",
                     f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
                 ]
             )
         lines.append(f"G0 Z{z_safe:.3f} F{machine.z_speed_mm_min:.0f}")
         return CalibrationOperationResult(
             operation_name="Z Contact & Pressure Test" if test_contact else "Z Pen-Up Position Check",
-            description="Moves to paper center and tests configured Z pen-up/pen-down heights.",
+            description="Moves pen tip to paper center and checks configured Z pen-up/pen-down heights.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
                 f"Configured Z Pen-Up: {z_up:.3f} mm, Effective Pen-Down: {z_down:.3f} mm.",
-                "Use a compliant/spring-loaded pen holder to avoid damaging the bed or pen tip.",
+                "Nozzle remains clear of paper surface while pen contacts.",
             ],
         )
 
@@ -382,7 +527,7 @@ class CalibrationService:
         *,
         test_speed_mm_min: float | None = None,
     ) -> CalibrationOperationResult:
-        """Generate a calibration square, crosshair, diagonal, and speed-test pattern."""
+        """Generate a calibration square, crosshair, and diagonals mapped via signed nozzle transforms."""
         fits, msg = machine.paper_fits_usable_area()
         if not fits:
             raise MachineConfigError(msg)
@@ -393,11 +538,17 @@ class CalibrationService:
         if write_f <= 0 or write_f > machine.max_xy_speed_mm_min:
             raise MachineConfigError(f"Invalid test writing speed: {write_f}")
 
-        ox = machine.origin_x_mm + machine.pen_offset_x_mm
-        oy = machine.origin_y_mm + machine.pen_offset_y_mm
+        ox, oy, x_end, y_end = paper_footprint_nozzle_bounds(
+            paper_width_mm=machine.paper_width_mm,
+            paper_height_mm=machine.paper_height_mm,
+            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+        )
         margin = 15.0
-        box_w = min(60.0, max(20.0, machine.paper_width_mm - 2 * margin))
-        box_h = min(60.0, max(20.0, machine.paper_height_mm - 2 * margin))
+        box_w = min(60.0, max(20.0, (x_end - ox) - 2 * margin))
+        box_h = min(60.0, max(20.0, (y_end - oy) - 2 * margin))
         x0 = ox + margin
         y0 = oy + margin
         x1 = x0 + box_w
@@ -406,10 +557,8 @@ class CalibrationService:
         ym = (y0 + y1) * 0.5
 
         lines = [
-            "; HandWrite Studio - Physical Calibration Pattern",
-            "; Draws a calibration box, diagonals, crosshair, and pressure/speed test lines",
+            "; HandWrite Studio - Manual Calibration Pattern (XYZ only, signed offsets)",
             *machine.startup_sequence_for_job(decimal_places=3),
-            # Square perimeter
             f"G0 X{x0:.3f} Y{y0:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G1 Z{z_down:.3f} F{machine.z_speed_mm_min:.0f}",
             f"G1 X{x1:.3f} Y{y0:.3f} F{write_f:.0f}",
@@ -417,17 +566,14 @@ class CalibrationService:
             f"G1 X{x0:.3f} Y{y1:.3f} F{write_f:.0f}",
             f"G1 X{x0:.3f} Y{y0:.3f} F{write_f:.0f}",
             f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
-            # Diagonal 1
             f"G0 X{x0:.3f} Y{y0:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G1 Z{z_down:.3f} F{machine.z_speed_mm_min:.0f}",
             f"G1 X{x1:.3f} Y{y1:.3f} F{write_f:.0f}",
             f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
-            # Diagonal 2
             f"G0 X{x1:.3f} Y{y0:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G1 Z{z_down:.3f} F{machine.z_speed_mm_min:.0f}",
             f"G1 X{x0:.3f} Y{y1:.3f} F{write_f:.0f}",
             f"G0 Z{z_up:.3f} F{machine.z_speed_mm_min:.0f}",
-            # Center crosshair
             f"G0 X{xm:.3f} Y{y0:.3f} F{machine.travel_speed_mm_min:.0f}",
             f"G1 Z{z_down:.3f} F{machine.z_speed_mm_min:.0f}",
             f"G1 X{xm:.3f} Y{y1:.3f} F{write_f:.0f}",
@@ -440,10 +586,9 @@ class CalibrationService:
         ]
         return CalibrationOperationResult(
             operation_name="Calibration Pattern",
-            description=f"Draws a {box_w:.0f}x{box_h:.0f} mm calibration square with diagonals and crosshair.",
+            description=f"Draws a {box_w:.0f}x{box_h:.0f} mm test square with diagonals and crosshair.",
             gcode_text="\n".join(lines) + "\n",
             safety_notes=[
-                "Measure the drawn square with a ruler to confirm XY scale accuracy and corner clearance.",
-                "Inspect pen-up diagonal transitions for any stray drag marks on paper.",
+                "Measure the drawn square to verify XY offset accuracy and corner clearance.",
             ],
         )

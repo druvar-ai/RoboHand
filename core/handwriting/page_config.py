@@ -63,6 +63,8 @@ class PageConfig(BaseModel):
     base_writing_size_mm: float = Field(default=5.8, ge=2.0, le=25.0)
     handwriting_scale_pct: int = Field(default=100, ge=50, le=200)
     notebook_thickness_mm: float = Field(default=14.0, ge=0.0, le=80.0)
+    page_turn_thickness_delta_mm: float = Field(default=0.0, ge=-5.0, le=5.0)
+    per_page_thickness_mm: dict[int, float] = Field(default_factory=dict)
     per_preset_margins: dict[str, dict[str, float]] = Field(default_factory=dict)
     per_preset_thickness_mm: dict[str, float] = Field(
         default_factory=lambda: {
@@ -75,8 +77,29 @@ class PageConfig(BaseModel):
 
     is_confirmed: bool = False
 
+    @property
+    def book_thickness_mm(self) -> float:
+        """User-supplied book/page thickness (mm) above bed reference."""
+        return self.notebook_thickness_mm
+
+    def book_thickness_for_page(self, page_index: int) -> float:
+        """Return effective writing surface book thickness (mm) for a specific 0-based page index."""
+        if page_index in self.per_page_thickness_mm:
+            return round(max(0.0, float(self.per_page_thickness_mm[page_index])), 3)
+        return round(max(0.0, self.notebook_thickness_mm + max(0, page_index) * self.page_turn_thickness_delta_mm), 3)
+
     @model_validator(mode="after")
     def _validate_dimensions_and_margins(self) -> "PageConfig":
+        import math
+
+        if not math.isfinite(self.notebook_thickness_mm) or self.notebook_thickness_mm < 0.0:
+            raise ValueError("Book thickness must be a finite non-negative number in millimeters.")
+        if not math.isfinite(self.page_turn_thickness_delta_mm):
+            raise ValueError("Per-page thickness change must be finite.")
+        for pg_idx, th in self.per_page_thickness_mm.items():
+            if not math.isfinite(th) or th < 0.0 or th > 80.0:
+                raise ValueError(f"Per-page thickness for page {pg_idx + 1} must be between 0.0 and 80.0 mm.")
+
         if self.preset in PAPER_PRESETS:
             pw, ph = PAPER_PRESETS[self.preset]
             self.page_width_mm = pw

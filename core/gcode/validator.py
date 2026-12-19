@@ -2,28 +2,41 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 
+from core.exceptions import MachineConfigError
 from core.gcode.models import ValidationIssue, ValidationReport
+from core.geometry.transforms import paper_footprint_nozzle_bounds
 from core.printer.machine_profile import MachineProfile
 
+logger = logging.getLogger(__name__)
+
 _TOKEN_RE = re.compile(r"^([A-Z])([+-]?(?:\d+(?:\.\d*)?|\.\d+))$")
+_BOOK_THICKNESS_HEADER_RE = re.compile(
+    r"^;\s*Book Thickness\s*\(mm\)\s*:\s*([+-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 ALLOWED_COMMANDS = {
     "G0", "G1", "G4", "G21", "G28", "G90",
-    "M0", "M25", "M84", "M104", "M117", "M140", "M204", "M400",
+    "M0", "M25", "M84", "M117", "M204", "M400",
 }
 
 FORBIDDEN_COMMANDS = {
     "G20": "Inch units (G20) are forbidden; only metric millimeters (G21) are allowed.",
+    "G29": "Automatic bed probing/leveling (G29) is forbidden; use manual calibration.",
     "G91": "Relative positioning (G91) is forbidden; only absolute positioning (G90) is allowed.",
     "G92": "Coordinate/extruder reset (G92) is forbidden.",
     "M82": "Extruder absolute mode (M82) is forbidden for pen plotting.",
     "M83": "Extruder relative mode (M83) is forbidden for pen plotting.",
-    "M109": "Hotend heating wait (M109) is forbidden for pen plotting; heaters must remain 0C.",
-    "M190": "Bed heating wait (M190) is forbidden for pen plotting; heaters must remain 0C.",
+    "M104": "Nozzle heating commands (M104) are forbidden in native pen-plotter G-code.",
+    "M109": "Hotend heating wait (M109) is forbidden for pen plotting; heaters must remain uncommanded.",
+    "M140": "Bed heating commands (M140) are forbidden in native pen-plotter G-code.",
+    "M190": "Bed heating wait (M190) is forbidden for pen plotting; heaters must remain uncommanded.",
     "M106": "Part cooling fan command (M106) is not permitted.",
+    "M420": "Mesh bed leveling state command (M420) is forbidden in manual pen-plotter workflow.",
     "M500": "EEPROM write (M500) is forbidden to protect printer firmware settings.",
     "M502": "EEPROM factory reset (M502) is forbidden.",
     "M851": "Firmware Z-offset modification (M851) is forbidden.",
@@ -33,7 +46,13 @@ FORBIDDEN_COMMANDS = {
 class GCodeValidator:
     """Validates generated or user-supplied plotting G-code against machine safety limits."""
 
-    def validate(self, gcode_text: str, machine: MachineProfile) -> ValidationReport:
+    def validate(
+        self,
+        gcode_text: str,
+        machine: MachineProfile,
+        *,
+        book_thickness_mm: float | None = None,
+    ) -> ValidationReport:
         errors: list[ValidationIssue] = []
         warnings: list[ValidationIssue] = []
 
@@ -60,27 +79,71 @@ class GCodeValidator:
         cur_y: float | None = None
         cur_z: float | None = None
         ps = machine.paper_surface
-        raised_surface = ps.is_raised_surface_active()
-        surface_checks_active = raised_surface or ps.is_calibrated
-        z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
+
+        header_book_mm: float | None = None
+        for ln in lines[:35]:
+            m_bt = _BOOK_THICKNESS_HEADER_RE.match(ln.strip())
+            if m_bt:
+                try:
+                    header_book_mm = float(m_bt.group(1))
+                except ValueError:
+                    pass
+                break
+
+        eff_book_mm = book_thickness_mm if book_thickness_mm is not None else header_book_mm
+        raised_surface = ps.is_raised_surface_active() or (eff_book_mm is not None and eff_book_mm > 1.0)
+        surface_checks_active = raised_surface or ps.is_calibrated or (eff_book_mm is not None)
+
+        ps_for_env = (
+            ps.model_copy(update={"notebook_thickness_mm": eff_book_mm, "notebook_installed": eff_book_mm > 1.0})
+            if eff_book_mm is not None
+            else ps
+        )
+
+        if eff_book_mm is not None or ps.is_calibrated or ps.is_raised_surface_active():
+            try:
+                zp = machine.resolve_z_profile(eff_book_mm)
+                allowance = 0.25 if ps.pen_mount_type == "rigid" else ps.max_pen_compression_mm
+                z_threshold = (zp.pen_up_z_mm + zp.pen_down_z_mm) * 0.5
+                min_safe_contact_val = max(
+                    machine.min_allowed_z_mm,
+                    zp.pen_down_z_mm - allowance,
+                    ps_for_env.min_safe_contact_z() if ps.is_calibrated else machine.min_allowed_z_mm,
+                )
+                min_req_pen_up_val = max(
+                    zp.pen_down_z_mm + min(2.0, machine.effective_pen_lift_height_mm() * 0.5),
+                    ps_for_env.min_required_pen_up_z() if ps.is_calibrated else 0.0,
+                )
+                min_req_safe_travel_val = max(
+                    zp.pen_up_z_mm,
+                    ps_for_env.min_required_safe_travel_z() if ps.is_calibrated else 0.0,
+                )
+            except MachineConfigError as exc:
+                errors.append(
+                    ValidationIssue(
+                        severity="ERROR",
+                        line_number=0,
+                        code="INVALID_Z_COMPENSATION",
+                        message=str(exc),
+                    )
+                )
+                z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
+                min_safe_contact_val = machine.min_allowed_z_mm
+                min_req_pen_up_val = machine.min_allowed_z_mm + 2.0
+                min_req_safe_travel_val = machine.min_allowed_z_mm + 4.0
+        else:
+            z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
+            min_safe_contact_val = ps.min_safe_contact_z()
+            min_req_pen_up_val = ps.min_required_pen_up_z()
+            min_req_safe_travel_val = ps.min_required_safe_travel_z()
+
         saw_startup_xy = False
         startup_max_z_seen: float | None = None
 
-        if raised_surface and (not ps.is_calibrated or not ps.calibration_confirmed):
-            errors.append(
-                ValidationIssue(
-                    severity="ERROR",
-                    line_number=0,
-                    code="PAPER_SURFACE_UNCALIBRATED",
-                    message=(
-                        f"Paper surface calibration is missing for raised setup "
-                        f"(estimated stack {ps.estimated_stack_height_mm():.1f} mm). "
-                        "Run Paper Surface Z Calibration before validating/running G-code."
-                    ),
-                )
-            )
         if surface_checks_active:
-            if ps.coordinate_reference_lost or not ps.bare_bed_reference_valid:
+            if ps.coordinate_reference_lost or (
+                ps.calibration_method == "bare_bed_assisted" and ps.is_calibrated and not ps.bare_bed_reference_valid
+            ):
                 errors.append(
                     ValidationIssue(
                         severity="ERROR",
@@ -88,24 +151,51 @@ class GCodeValidator:
                         code="COORDINATE_REFERENCE_LOST",
                         message=(
                             ps.reference_lost_reason
-                            or "Machine coordinate reference is lost or bare-bed reference is unverified."
+                            or "Machine coordinate reference is lost or invalid. Re-verify reference before running."
                         ),
                     )
                 )
-            cal_ok, cal_errs = ps.validate_calibration_state(
-                max_z_mm=machine.max_z_mm,
-                min_z_mm=machine.min_allowed_z_mm,
-            )
-            if ps.is_calibrated and not cal_ok:
-                for ce in cal_errs:
-                    errors.append(
-                        ValidationIssue(
-                            severity="ERROR",
-                            line_number=0,
-                            code="PAPER_SURFACE_INVALID",
-                            message=ce,
+            if ps.is_calibrated:
+                cal_ok, cal_errs = ps_for_env.validate_calibration_state(
+                    max_z_mm=machine.max_z_mm,
+                    min_z_mm=machine.min_allowed_z_mm,
+                )
+                if not cal_ok:
+                    for ce in cal_errs:
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=0,
+                                code="PAPER_SURFACE_INVALID",
+                                message=ce,
+                            )
                         )
-                    )
+
+        if not (
+            math.isfinite(machine.pen_offset_x_mm)
+            and math.isfinite(machine.pen_offset_y_mm)
+            and math.isfinite(machine.pen_offset_z_mm)
+        ):
+            errors.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    line_number=0,
+                    code="INVALID_PEN_OFFSETS",
+                    message="Pen X/Y/Z offset configuration must be finite numbers.",
+                )
+            )
+        elif machine.pen_offset_z_mm >= 0.0:
+            errors.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    line_number=0,
+                    code="UNSAFE_PEN_Z_OFFSET",
+                    message=(
+                        f"Pen Z offset ({machine.pen_offset_z_mm:+.2f} mm) places nozzle AT OR BELOW pen tip; "
+                        "risk of nozzle collision with book."
+                    ),
+                )
+            )
 
         xs: list[float] = []
         ys: list[float] = []
@@ -217,26 +307,20 @@ class GCodeValidator:
                 cur_z = 0.0 if homes_z else cur_z
                 continue
 
-            if norm_cmd in {"M0", "M25", "M84", "M400", "G4", "M104", "M140", "M204"}:
-                if norm_cmd in {"M104", "M140"}:
-                    s_val: float | None = None
+            if norm_cmd in {"M0", "M25", "M84", "M400", "G4", "M204"}:
+                if norm_cmd == "G4":
                     for tok in tokens[1:]:
                         m = _TOKEN_RE.match(tok)
-                        if m and m.group(1) == "S":
-                            s_val = float(m.group(2))
-                    if s_val is None or s_val != 0.0:
-                        errors.append(
-                            ValidationIssue(
-                                severity="ERROR",
-                                line_number=line_idx,
-                                code="FORBIDDEN_COMMAND",
-                                message=(
-                                    f"Heater command {norm_cmd} with S={s_val} is forbidden; "
-                                    "only S0 (0C OFF) is permitted for pen plotting."
-                                ),
-                                raw_line=raw_line,
+                        if m and m.group(1) in {"P", "S"} and float(m.group(2)) < 0.0:
+                            errors.append(
+                                ValidationIssue(
+                                    severity="ERROR",
+                                    line_number=line_idx,
+                                    code="INVALID_PAUSE",
+                                    message="G4 dwell time cannot be negative.",
+                                    raw_line=raw_line,
+                                )
                             )
-                        )
                 if norm_cmd == "M204":
                     for tok in tokens[1:]:
                         m = _TOKEN_RE.match(tok)
@@ -393,7 +477,7 @@ class GCodeValidator:
                         )
                     )
                 else:
-                    if surface_checks_active and z_val < ps.min_safe_contact_z() - 0.01:
+                    if surface_checks_active and z_val < min_safe_contact_val - 0.01:
                         errors.append(
                             ValidationIssue(
                                 severity="ERROR",
@@ -401,12 +485,12 @@ class GCodeValidator:
                                 code="PEN_BELOW_PAPER_SURFACE",
                                 message=(
                                     f"Z={z_val:.3f} mm is below safe paper contact limit "
-                                    f"({ps.min_safe_contact_z():.3f} mm); risk of colliding with notebook/bed."
+                                    f"({min_safe_contact_val:.3f} mm); risk of colliding with book/bed."
                                 ),
                                 raw_line=raw_line,
                             )
                         )
-                    if surface_checks_active and norm_cmd == "G0" and z_val < ps.min_required_pen_up_z() - 0.01:
+                    if surface_checks_active and norm_cmd == "G0" and z_val < min_req_pen_up_val - 0.01:
                         errors.append(
                             ValidationIssue(
                                 severity="ERROR",
@@ -414,7 +498,7 @@ class GCodeValidator:
                                 code="PEN_UP_BELOW_SURFACE",
                                 message=(
                                     f"Pen-up / rapid Z={z_val:.3f} mm fails to clear paper surface "
-                                    f"(minimum required {ps.min_required_pen_up_z():.3f} mm)."
+                                    f"(minimum required {min_req_pen_up_val:.3f} mm)."
                                 ),
                                 raw_line=raw_line,
                             )
@@ -423,7 +507,7 @@ class GCodeValidator:
                         pen_down_moves += 1
                     else:
                         pen_up_moves += 1
-                        if surface_checks_active and z_val < ps.min_required_pen_up_z() - 0.01:
+                        if surface_checks_active and z_val < min_req_pen_up_val - 0.01:
                             errors.append(
                                 ValidationIssue(
                                     severity="ERROR",
@@ -431,7 +515,7 @@ class GCodeValidator:
                                     code="PEN_UP_BELOW_SURFACE",
                                     message=(
                                         f"Pen-up Z={z_val:.3f} mm fails to clear paper surface "
-                                        f"(minimum required {ps.min_required_pen_up_z():.3f} mm)."
+                                        f"(minimum required {min_req_pen_up_val:.3f} mm)."
                                     ),
                                     raw_line=raw_line,
                                 )
@@ -460,7 +544,7 @@ class GCodeValidator:
                             raw_line=raw_line,
                         )
                     )
-                if norm_cmd == "G0" and surface_checks_active and new_z is not None and new_z < ps.min_required_pen_up_z() - 0.01:
+                if norm_cmd == "G0" and surface_checks_active and new_z is not None and new_z < min_req_pen_up_val - 0.01:
                     errors.append(
                         ValidationIssue(
                             severity="ERROR",
@@ -468,7 +552,7 @@ class GCodeValidator:
                             code="PEN_UP_BELOW_SURFACE",
                             message=(
                                 f"Rapid XY travel attempted at Z={new_z:.3f} mm which fails to clear "
-                                f"paper surface ({ps.min_required_pen_up_z():.3f} mm)."
+                                f"paper surface ({min_req_pen_up_val:.3f} mm)."
                             ),
                             raw_line=raw_line,
                         )
@@ -518,12 +602,13 @@ class GCodeValidator:
                     elif norm_cmd == "G1":
                         pen_down_moves += 1
                 if new_x is not None and new_y is not None and new_z is not None:
-                    env_ok, env_msg = ps.check_tool_collision_envelope(
+                    env_ok, env_msg = ps_for_env.check_tool_collision_envelope(
                         new_x,
                         new_y,
                         new_z,
                         pen_offset_x_mm=machine.pen_offset_x_mm,
                         pen_offset_y_mm=machine.pen_offset_y_mm,
+                        pen_offset_z_mm=machine.pen_offset_z_mm,
                         bed_width_mm=machine.bed_width_mm,
                         bed_depth_mm=machine.bed_depth_mm,
                     )
@@ -569,8 +654,7 @@ class GCodeValidator:
             )
 
         if surface_checks_active and startup_max_z_seen is not None:
-            min_safe_travel = ps.min_required_safe_travel_z()
-            if startup_max_z_seen < min_safe_travel - 0.01:
+            if startup_max_z_seen < min_req_safe_travel_val - 0.01:
                 errors.append(
                     ValidationIssue(
                         severity="ERROR",
@@ -578,18 +662,21 @@ class GCodeValidator:
                         code="INSUFFICIENT_SAFE_TRAVEL",
                         message=(
                             f"Initial safe travel Z ({startup_max_z_seen:.3f} mm) is below required clearance "
-                            f"({min_safe_travel:.3f} mm) for configured paper surface."
+                            f"({min_req_safe_travel_val:.3f} mm) for configured paper surface."
                         ),
                     )
                 )
 
-        if not machine.is_calibrated:
+        if not machine.is_calibrated and not machine.vertical_offset_verified:
             warnings.append(
                 ValidationIssue(
                     severity="WARNING",
                     line_number=0,
                     code="MACHINE_UNCALIBRATED",
-                    message="Machine profile is marked uncalibrated. Verify Z heights and paper origin before running.",
+                    message=(
+                        "Pen-to-nozzle vertical offset has not completed one-time physical verification. "
+                        "Verify Z heights before unattended plotting."
+                    ),
                 )
             )
 
@@ -619,3 +706,126 @@ class GCodeValidator:
             min_z_seen=min(zs) if zs else None,
             max_z_seen=max(zs) if zs else None,
         )
+
+    def validate_export_readiness(
+        self,
+        gcode_text: str,
+        machine: MachineProfile,
+        *,
+        paper_width_mm: float | None = None,
+        paper_height_mm: float | None = None,
+        orientation: str = "portrait",
+        is_multipass: bool = False,
+        book_thickness_mm: float | None = None,
+        require_verified_profile: bool = True,
+    ) -> tuple[bool, list[str]]:
+        """Execute all hardware and geometry safety checks required prior to exporting G-code."""
+        failures: list[str] = []
+
+        # 1. Pen offset configuration exists and is valid
+        if not (
+            math.isfinite(machine.pen_offset_x_mm)
+            and math.isfinite(machine.pen_offset_y_mm)
+            and math.isfinite(machine.pen_offset_z_mm)
+        ):
+            failures.append("Check 1 failed: Pen X/Y/Z offsets must be valid finite numbers.")
+        elif machine.pen_offset_z_mm >= 0.0:
+            failures.append(
+                f"Check 1 failed: Pen Z offset ({machine.pen_offset_z_mm:+.2f} mm) must be negative so pen extends below nozzle."
+            )
+
+        # Resolve book thickness from explicit parameter or G-code header
+        header_book_mm: float | None = None
+        for ln in gcode_text.splitlines()[:35]:
+            m_bt = _BOOK_THICKNESS_HEADER_RE.match(ln.strip())
+            if m_bt:
+                try:
+                    header_book_mm = float(m_bt.group(1))
+                except ValueError:
+                    pass
+                break
+        eff_book_mm = book_thickness_mm if book_thickness_mm is not None else header_book_mm
+
+        # 2. Profile verification / coordinate integrity
+        ps = machine.paper_surface
+        if ps.coordinate_reference_lost:
+            failures.append(
+                f"Check 2 failed: {ps.reference_lost_reason or 'Coordinate reference lost.'}"
+            )
+        elif require_verified_profile and not (machine.is_calibrated or machine.vertical_offset_verified):
+            failures.append("Check 2 failed: Manual calibration is incomplete or unconfirmed.")
+        elif ps.is_calibrated:
+            ps_chk = (
+                ps.model_copy(
+                    update={
+                        "notebook_thickness_mm": eff_book_mm,
+                        "notebook_installed": bool(ps.notebook_installed or eff_book_mm > 1.0),
+                    }
+                )
+                if eff_book_mm is not None
+                else ps
+            )
+            cal_ok, cal_errs = ps_chk.validate_calibration_state(
+                max_z_mm=machine.max_z_mm,
+                min_z_mm=machine.min_allowed_z_mm,
+            )
+            if not cal_ok:
+                failures.append("Check 2 failed: " + "; ".join(cal_errs))
+
+        # 3. Notebook dimensions are valid
+        if paper_width_mm is not None and paper_height_mm is not None:
+            pw, ph = paper_width_mm, paper_height_mm
+        elif orientation == "landscape":
+            pw, ph = machine.paper_height_mm, machine.paper_width_mm
+        else:
+            pw, ph = machine.paper_width_mm, machine.paper_height_mm
+
+        if pw <= 10.0 or ph <= 10.0 or not (math.isfinite(pw) and math.isfinite(ph)):
+            failures.append(f"Check 3 failed: Notebook dimensions ({pw} x {ph} mm) are invalid.")
+
+        # 4. Writing area / notebook fits within printer travel (single-pass or planned multi-pass)
+        ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
+        nx0, ny0, nx1, ny1 = paper_footprint_nozzle_bounds(
+            paper_width_mm=pw,
+            paper_height_mm=ph,
+            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
+            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            pen_offset_x_mm=machine.pen_offset_x_mm,
+            pen_offset_y_mm=machine.pen_offset_y_mm,
+            orientation=orientation,
+        )
+        if nx0 < ux0 - 1e-3 or nx1 > ux1 + 1e-3 or (not is_multipass and (ny0 < uy0 - 1e-3 or ny1 > uy1 + 1e-3)):
+            failures.append(
+                f"Check 4 failed: Transformed nozzle travel X[{nx0:.1f}, {nx1:.1f}] Y[{ny0:.1f}, {ny1:.1f}] "
+                f"exceeds usable printer limits X[{ux0:.1f}, {ux1:.1f}] Y[{uy0:.1f}, {uy1:.1f}]."
+            )
+
+        # 5, 6, 7. Pen-down, pen-up, safe Z, and nozzle clearance safety
+        try:
+            zp = machine.resolve_z_profile(eff_book_mm)
+            if zp.pen_up_z_mm < zp.pen_down_z_mm + 1.5:
+                failures.append(
+                    f"Check 6 failed: Pen-up Z ({zp.pen_up_z_mm:.2f}) must clear Pen-down Z ({zp.pen_down_z_mm:.2f}) by >= 1.5 mm."
+                )
+            if zp.safe_travel_z_mm < zp.pen_up_z_mm:
+                failures.append(
+                    f"Check 6 failed: Safe travel Z ({zp.safe_travel_z_mm:.2f}) must be >= Pen-up Z ({zp.pen_up_z_mm:.2f})."
+                )
+            if ps.enforce_nozzle_clearance and ps.is_calibrated and zp.nozzle_clearance_mm < ps.min_nozzle_clearance_mm - 0.05:
+                failures.append(
+                    f"Check 7 failed: Nozzle clearance ({zp.nozzle_clearance_mm:.2f} mm) is below mandatory {ps.min_nozzle_clearance_mm:.1f} mm."
+                )
+        except Exception as exc:
+            failures.append(f"Check 5/6/7 failed: {exc}")
+
+        # 8, 9, 10. Transformed coordinates in limits, no extrusion/heating, pause/resume valid
+        rep = self.validate(gcode_text, machine, book_thickness_mm=eff_book_mm)
+        if not rep.is_valid:
+            failures.extend(f"Check 8/9/10 failed (L{e.line_number} {e.code}): {e.message}" for e in rep.errors)
+
+        if machine.pause_command not in {"SEPARATE_FILES", "M0", "M25"}:
+            failures.append(f"Check 10 failed: Unsupported pause command '{machine.pause_command}'.")
+
+        if failures:
+            logger.warning("Export readiness checks failed (%d): %s", len(failures), "; ".join(failures[:3]))
+        return (len(failures) == 0, failures)

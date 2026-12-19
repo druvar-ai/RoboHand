@@ -21,6 +21,10 @@ class GCodeCanvasWidget(QWidget):
         self._page_index: int = 0
         self._pass_filter: int | None = None
         self._show_pen_up: bool = True
+        self._page_width_mm: float | None = None
+        self._page_height_mm: float | None = None
+        self._orientation: str = "portrait"
+        self._page_number_text: str = ""
         self._theme_name: str = "light_green"
         self._zoom: float = 1.0
         self._pan = QPointF(0.0, 0.0)
@@ -37,11 +41,37 @@ class GCodeCanvasWidget(QWidget):
         machine: MachineProfile | None,
         page_index: int = 0,
         pass_filter: int | None = None,
+        *,
+        page_width_mm: float | None = None,
+        page_height_mm: float | None = None,
+        orientation: str = "portrait",
+        page_number_text: str = "",
     ) -> None:
         self._sim = sim
         self._machine = machine
         self._page_index = page_index
         self._pass_filter = pass_filter
+        if page_width_mm is not None:
+            self._page_width_mm = page_width_mm
+        if page_height_mm is not None:
+            self._page_height_mm = page_height_mm
+        self._orientation = "landscape" if orientation == "landscape" else "portrait"
+        if page_number_text:
+            self._page_number_text = page_number_text
+        self.update()
+
+    def set_page_geometry(
+        self,
+        *,
+        width_mm: float,
+        height_mm: float,
+        orientation: str = "portrait",
+        page_number_text: str = "",
+    ) -> None:
+        self._page_width_mm = float(width_mm)
+        self._page_height_mm = float(height_mm)
+        self._orientation = "landscape" if orientation == "landscape" else "portrait"
+        self._page_number_text = str(page_number_text or "")
         self.update()
 
     def set_page_index(self, page_index: int) -> None:
@@ -123,11 +153,15 @@ class GCodeCanvasWidget(QWidget):
         painter.setPen(QPen(QColor(pal.success), 1.4, Qt.PenStyle.DashLine))
         painter.drawRect(usable_rect)
 
-        # Paper footprint
-        px0 = m.origin_x_mm + m.pen_offset_x_mm
-        py0 = m.origin_y_mm + m.pen_offset_y_mm
-        p_tl = to_px(px0, py0 + m.paper_height_mm)
-        p_br = to_px(px0 + m.paper_width_mm, py0)
+        # Paper footprint mapped into carriage coordinates (pen_origin - offset)
+        pw = self._page_width_mm if self._page_width_mm is not None else m.paper_width_mm
+        ph = self._page_height_mm if self._page_height_mm is not None else m.paper_height_mm
+        bed_pw = ph if self._orientation == "landscape" else pw
+        bed_ph = pw if self._orientation == "landscape" else ph
+        px0 = (m.origin_x_mm + m.paper_start_x_mm) - m.pen_offset_x_mm
+        py0 = (m.origin_y_mm + m.paper_start_y_mm) - m.pen_offset_y_mm
+        p_tl = to_px(px0, py0 + bed_ph)
+        p_br = to_px(px0 + bed_pw, py0)
         paper_rect = QRectF(p_tl, p_br)
         painter.fillRect(paper_rect, QColor(pal.canvas_paper_bg))
         painter.setPen(QPen(QColor(pal.secondary_accent), 1.2))
@@ -137,10 +171,12 @@ class GCodeCanvasWidget(QWidget):
         segs = self._sim.segments_for_page(self._page_index)
         if self._pass_filter is not None:
             segs = [s for s in segs if s.pass_index == self._pass_filter]
+        oob_found = False
         for seg in segs:
             p0 = to_px(seg.x0, seg.y0)
             p1 = to_px(seg.x1, seg.y1)
             if seg.out_of_bounds:
+                oob_found = True
                 painter.setPen(QPen(QColor(pal.error), 2.2))
                 painter.drawLine(p0, p1)
             elif seg.is_pen_down:
@@ -151,3 +187,19 @@ class GCodeCanvasWidget(QWidget):
                 pu.setAlpha(150)
                 painter.setPen(QPen(pu, 0.9, Qt.PenStyle.DotLine))
                 painter.drawLine(p0, p1)
+
+        # Overlay labels for page badge, orientation, and boundary warning
+        badge = self._page_number_text or f"Page {self._page_index + 1}"
+        painter.setPen(QColor(pal.secondary_text))
+        painter.drawText(
+            bed_rect.adjusted(6, 4, -6, -4),
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+            f"{badge} · {self._orientation.title()} ({pw:.0f}x{ph:.0f} mm)",
+        )
+        if oob_found:
+            painter.setPen(QColor(pal.error))
+            painter.drawText(
+                bed_rect.adjusted(6, 4, -6, -4),
+                Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+                "OUT OF PRINTABLE BOUNDS",
+            )

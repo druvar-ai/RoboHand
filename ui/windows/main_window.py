@@ -167,20 +167,20 @@ class MainWindow(QMainWindow):
 
         page_classes: list[type[BasePage]] = [
             DashboardPage,
-            ProfileManagerPage,
-            SampleAnalysisPage,
-            RedInkRemovalPage,
             DocumentImportPage,
             TextEditorPage,
             PageConfigurationPage,
             HandwritingPreviewPage,
-            DiagramEditorPage,
-            DiagramLibraryPage,
-            PrinterConfigPage,
-            CalibrationPage,
             GCodeGeneratorPage,
             GCodeSimulatorPage,
             PrintJobManagerPage,
+            DiagramEditorPage,
+            DiagramLibraryPage,
+            ProfileManagerPage,
+            SampleAnalysisPage,
+            RedInkRemovalPage,
+            PrinterConfigPage,
+            CalibrationPage,
             SettingsPage,
             LogsDiagnosticsPage,
         ]
@@ -197,6 +197,12 @@ class MainWindow(QMainWindow):
                 page.theme_changed.connect(self.apply_theme)
             if isinstance(page, HandwritingPreviewPage):
                 page.save_project_requested.connect(self._save_project)
+
+            if page.page_key == "printer_config":
+                sep_item = QListWidgetItem("── Hardware Setup (Configure Once) ──")
+                sep_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                sep_item.setData(Qt.ItemDataRole.UserRole, None)
+                self.nav_list.addItem(sep_item)
 
             self._pages[page.page_key] = page
             self._page_keys.append(page.page_key)
@@ -259,7 +265,11 @@ class MainWindow(QMainWindow):
             self.nav_manager.push(page_key)
         idx = self._page_keys.index(page_key)
         self.nav_list.blockSignals(True)
-        self.nav_list.setCurrentRow(idx)
+        for row in range(self.nav_list.count()):
+            it = self.nav_list.item(row)
+            if it is not None and it.data(Qt.ItemDataRole.UserRole) == page_key:
+                self.nav_list.setCurrentRow(row)
+                break
         self.nav_list.blockSignals(False)
         self.stack.setCurrentIndex(idx)
         self._pages[page_key].on_activated()
@@ -280,8 +290,9 @@ class MainWindow(QMainWindow):
         self.navigate_to("dashboard", record_history=True)
 
     def _on_nav_row_changed(self, row: int) -> None:
-        if 0 <= row < len(self._page_keys):
-            key = self._page_keys[row]
+        item = self.nav_list.item(row) if row >= 0 else None
+        key = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if isinstance(key, str) and key in self._pages:
             self.navigate_to(key, record_history=True)
 
     def _set_status(self, msg: str) -> None:
@@ -293,9 +304,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_statusbar_context(self) -> None:
         st = self.container.active_state
-        prof = st.active_profile.name if st.active_profile else "Default Parametric"
-        cal = "Calibrated" if (st.active_machine and st.active_machine.is_calibrated) else "Uncalibrated"
-        self._context_lbl.setText(f"Project: {st.name} | Style: {prof} | Printer: {cal}")
+        machine_name = st.active_machine.model_name if st.active_machine else "No Printer Profile"
+        thick = st.page_config.book_thickness_mm
+        orient = st.page_config.orientation.title()
+        self._context_lbl.setText(
+            f"Project: {st.name} | Printer: {machine_name} | Book: {thick:.1f} mm ({orient})"
+        )
 
     def confirm_discard_unsaved(self, action_label: str = "continue") -> bool:
         """Confirm before discarding unsaved workspace changes; returns True if safe to proceed."""

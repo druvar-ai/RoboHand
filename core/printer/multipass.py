@@ -67,10 +67,12 @@ class MultiPassDocumentPlan(BaseModel):
 def _group_atomic_elements(
     strokes: list[VectorStroke],
     diagram_boxes_mm: list[tuple[float, float, float, float]] | None = None,
+    *,
+    axis: Literal["x", "y"] = "y",
 ) -> list[tuple[float, float, list[int]]]:
     """Group strokes into atomic elements (lines/diagrams) so words or boxes are never sliced at pass splits.
 
-    Returns sorted list of `(min_y, max_y, stroke_indices)` partitioning `0..len(strokes)-1` cleanly.
+    Returns sorted list of `(min_coord, max_coord, stroke_indices)` partitioning `0..len(strokes)-1` cleanly.
     """
     if not strokes:
         return []
@@ -79,10 +81,9 @@ def _group_atomic_elements(
     free_strokes: list[tuple[float, float, int]] = []
 
     for idx, st in enumerate(strokes):
-        _, sy0, _, sy1 = st.bounding_box()
+        sx0, sy0, sx1, sy1 = st.bounding_box()
         assigned_diag = False
         if getattr(st, "is_diagram", False) and diagram_boxes_mm:
-            sx0, _, sx1, _ = st.bounding_box()
             cx, cy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
             for d_idx, (dx0, dy0, dx1, dy1) in enumerate(diagram_boxes_mm):
                 if (dx0 - 2.0 <= cx <= dx1 + 2.0) and (dy0 - 2.0 <= cy <= dy1 + 2.0):
@@ -90,46 +91,56 @@ def _group_atomic_elements(
                     assigned_diag = True
                     break
         if not assigned_diag:
-            free_strokes.append((sy0, sy1, idx))
+            c0, c1 = (sx0, sx1) if axis == "x" else (sy0, sy1)
+            free_strokes.append((c0, c1, idx))
 
     groups: list[tuple[float, float, list[int]]] = []
 
     # Diagram blocks stay whole unless taller than a full printer travel span (handled cleanly if needed)
     for d_idx, idxs in diag_buckets.items():
-        ys0 = [strokes[i].bounding_box()[1] for i in idxs]
-        ys1 = [strokes[i].bounding_box()[3] for i in idxs]
-        groups.append((min(ys0), max(ys1), idxs))
+        if axis == "x":
+            cs0 = [strokes[i].bounding_box()[0] for i in idxs]
+            cs1 = [strokes[i].bounding_box()[2] for i in idxs]
+        else:
+            cs0 = [strokes[i].bounding_box()[1] for i in idxs]
+            cs1 = [strokes[i].bounding_box()[3] for i in idxs]
+        groups.append((min(cs0), max(cs1), idxs))
 
-    # Cluster nearby handwriting/free strokes belonging to the same visual row (within 2.2mm center Y)
+    # Cluster nearby handwriting/free strokes belonging to the same visual row (within 2.2mm center)
     free_strokes.sort(key=lambda item: (item[0] + item[1]) * 0.5)
-    for sy0, sy1, idx in free_strokes:
-        cy = (sy0 + sy1) * 0.5
+    for c0, c1, idx in free_strokes:
+        center = (c0 + c1) * 0.5
         if groups and not getattr(strokes[groups[-1][2][0]], "is_diagram", False):
             prev_min, prev_max, prev_idxs = groups[-1]
-            prev_cy = (prev_min + prev_max) * 0.5
-            if abs(cy - prev_cy) <= 2.2 and (max(prev_max, sy1) - min(prev_min, sy0)) <= 18.0:
+            prev_center = (prev_min + prev_max) * 0.5
+            if abs(center - prev_center) <= 2.2 and (max(prev_max, c1) - min(prev_min, c0)) <= 18.0:
                 prev_idxs.append(idx)
-                groups[-1] = (min(prev_min, sy0), max(prev_max, sy1), prev_idxs)
+                groups[-1] = (min(prev_min, c0), max(prev_max, c1), prev_idxs)
                 continue
-        groups.append((sy0, sy1, [idx]))
+        groups.append((c0, c1, [idx]))
 
     groups.sort(key=lambda g: (g[0], g[1]))
     return groups
 
 
-def _shift_stroke_y(
+def _shift_stroke_axis(
     stroke: VectorStroke,
-    offset_y_mm: float,
-    max_y_mm: float | None = None,
+    offset_mm: float,
+    *,
+    axis: Literal["x", "y"] = "y",
+    max_coord_mm: float | None = None,
 ) -> VectorStroke:
-    def _clamp_y(y_val: float) -> float:
-        shifted = round(y_val - offset_y_mm, 4)
-        if max_y_mm is not None:
-            shifted = max(0.0, min(round(max_y_mm, 4), shifted))
+    def _clamp(val: float) -> float:
+        shifted = round(val - offset_mm, 4)
+        if max_coord_mm is not None:
+            shifted = max(0.0, min(round(max_coord_mm, 4), shifted))
         return shifted
 
     return VectorStroke(
-        points=[Point2D(x=p.x, y=_clamp_y(p.y)) for p in stroke.points],
+        points=[
+            Point2D(x=_clamp(p.x), y=p.y) if axis == "x" else Point2D(x=p.x, y=_clamp(p.y))
+            for p in stroke.points
+        ],
         is_pen_down=stroke.is_pen_down,
         is_inferred=stroke.is_inferred,
         is_diagram=stroke.is_diagram,
@@ -166,10 +177,10 @@ def build_multipass_plan(
         pw, ph = page.width_mm, page.height_mm
         needs_mp, _, mp_msg = machine.requires_multipass(pw, ph, orientation)
 
-        # Single pass case: keep exact coordinates cleanly bounded within usable origin
+        # Single pass case: keep exact physical pen-bed coordinates cleanly
         if not needs_mp:
-            local_ox = max(ux0, min(machine.origin_x_mm + machine.paper_start_x_mm, ux1 - min(pw, span_x)))
-            local_oy = max(uy0, min(machine.origin_y_mm + machine.paper_start_y_mm, uy1 - min(ph, span_y)))
+            local_ox = machine.origin_x_mm + machine.paper_start_x_mm
+            local_oy = machine.origin_y_mm + machine.paper_start_y_mm
             p_plan = PassSegmentPlan(
                 page_index=page.page_index,
                 pass_index=0,
@@ -189,16 +200,20 @@ def build_multipass_plan(
             continue
 
         any_multipass = True
+        slice_axis: Literal["x", "y"] = "x" if orientation == "landscape" else "y"
+        axis_len = pw if slice_axis == "x" else ph
+        cross_len = ph if slice_axis == "x" else pw
         diag_boxes = (diagram_boxes_by_page or {}).get(page.page_index, [])
-        groups = _group_atomic_elements(page.strokes, diag_boxes)
+        groups = _group_atomic_elements(page.strokes, diag_boxes, axis=slice_axis)
 
         # If a single diagram element is taller than `span_y - 4.0`, split its sub-strokes individually
         expanded_groups: list[tuple[float, float, list[int]]] = []
         for gmin, gmax, idxs in groups:
             if (gmax - gmin) > (span_y - 4.0) and len(idxs) > 1:
                 for i in idxs:
-                    _, sy0, _, sy1 = page.strokes[i].bounding_box()
-                    expanded_groups.append((sy0, sy1, [i]))
+                    bb = page.strokes[i].bounding_box()
+                    c0, c1 = (bb[0], bb[2]) if slice_axis == "x" else (bb[1], bb[3])
+                    expanded_groups.append((c0, c1, [i]))
             else:
                 expanded_groups.append((gmin, gmax, idxs))
         expanded_groups.sort(key=lambda g: (g[0], g[1]))
@@ -209,12 +224,12 @@ def build_multipass_plan(
         remaining_groups = list(expanded_groups)
 
         # Keep Pass 1 aligned to upper plate edge + calibrated top_edge_alignment_y_mm
-        win_limit = min(ph, span_y - max(0.0, machine.top_edge_alignment_y_mm))
+        win_limit = min(axis_len, span_y - max(0.0, machine.top_edge_alignment_y_mm))
 
         while remaining_groups or not page_passes_raw:
-            pass_end = min(ph, win_start + span_y)
+            pass_end = min(axis_len, win_start + span_y)
             if not page_passes_raw:
-                pass_end = min(ph, win_limit)
+                pass_end = min(axis_len, win_limit)
 
             chosen_idxs: list[int] = []
             next_remaining: list[tuple[float, float, list[int]]] = []
@@ -223,7 +238,7 @@ def build_multipass_plan(
             for gmin, gmax, idxs in remaining_groups:
                 if gmax <= pass_end - 0.01 and gmin >= win_start - 0.01:
                     chosen_idxs.extend(idxs)
-                elif pass_end >= ph - 0.05 and gmax <= ph + 0.5:
+                elif pass_end >= axis_len - 0.05 and gmax <= axis_len + 0.5:
                     chosen_idxs.extend(idxs)
                 else:
                     next_remaining.append((gmin, gmax, idxs))
@@ -232,10 +247,13 @@ def build_multipass_plan(
 
             actual_end = pass_end
             if chosen_idxs:
-                max_drawn_y = max(page.strokes[i].bounding_box()[3] for i in chosen_idxs)
-                actual_end = min(pass_end, max(win_start + 10.0, max_drawn_y + 2.0))
+                max_drawn = max(
+                    (page.strokes[i].bounding_box()[2] if slice_axis == "x" else page.strokes[i].bounding_box()[3])
+                    for i in chosen_idxs
+                )
+                actual_end = min(pass_end, max(win_start + 10.0, max_drawn + 2.0))
 
-            page_passes_raw.append((win_start, min(ph, win_start + span_y), chosen_idxs))
+            page_passes_raw.append((win_start, min(axis_len, win_start + span_y), chosen_idxs))
             if not next_remaining:
                 break
 
@@ -248,11 +266,11 @@ def build_multipass_plan(
                 win_start = min(safe_jump, max(0.0, next_start_candidate - 2.0))
             else:
                 win_start = safe_jump
-            # Snap final pass cleanly so lower notebook edge sits inside calibrated travel
-            if ph - win_start <= span_y:
+            # Snap final pass cleanly so lower edge sits inside calibrated travel
+            if axis_len - win_start <= span_y:
                 win_start = max(
                     0.0,
-                    min(win_start, ph - span_y + machine.bottom_edge_alignment_y_mm),
+                    min(win_start, axis_len - span_y + machine.bottom_edge_alignment_y_mm),
                 )
             remaining_groups = next_remaining
 
@@ -265,33 +283,49 @@ def build_multipass_plan(
                 break
 
         total_p = len(page_passes_raw)
-        # Fit pass X origin strictly inside [ux0, ux1] so valid handwriting stays in bounds
+        # Fit pass X/Y origin so transformed nozzle carriage (pen - offset) stays strictly inside [ux0..ux1, uy0..uy1]
         fit_ox = max(
-            ux0 - machine.pen_offset_x_mm,
-            min(machine.origin_x_mm + machine.paper_start_x_mm, ux1 - min(pw, span_x) - machine.pen_offset_x_mm),
+            ux0 + machine.pen_offset_x_mm,
+            min(
+                machine.origin_x_mm + machine.paper_start_x_mm,
+                ux1 - min(cross_len, span_x) + machine.pen_offset_x_mm,
+            ),
         )
-        fit_oy = uy0 - machine.pen_offset_y_mm
+        fit_oy = uy0 + machine.pen_offset_y_mm
 
         for p_idx, (w_start, w_end, idxs) in enumerate(page_passes_raw):
-            local_h = round(max(10.0, min(span_y, w_end - w_start)), 3)
+            local_span = round(max(10.0, min(span_y, w_end - w_start)), 3)
             shifted_strokes = [
-                _shift_stroke_y(page.strokes[i], w_start, max_y_mm=local_h)
+                _shift_stroke_axis(page.strokes[i], w_start, axis=slice_axis, max_coord_mm=local_span)
                 for i in sorted(idxs)
             ]
-            # Keep ruled baselines appearing in this pass shifted to local coordinates too
-            local_rules = [
-                round(ry - w_start, 3)
-                for ry in page.ruled_baselines_mm
-                if w_start <= ry <= w_start + local_h
-            ]
+            if slice_axis == "x":
+                local_w, local_h = local_span, ph
+                local_rules = list(page.ruled_baselines_mm)
+                m_left = max(0.0, page.margin_left_mm - w_start)
+                m_right = max(0.0, page.margin_right_mm - (pw - (w_start + local_span)))
+                m_top = page.margin_top_mm
+                m_bottom = page.margin_bottom_mm
+            else:
+                local_w, local_h = pw, local_span
+                local_rules = [
+                    round(ry - w_start, 3)
+                    for ry in page.ruled_baselines_mm
+                    if w_start <= ry <= w_start + local_span
+                ]
+                m_left = page.margin_left_mm
+                m_right = page.margin_right_mm
+                m_top = max(0.0, page.margin_top_mm - w_start)
+                m_bottom = max(0.0, page.margin_bottom_mm - (ph - (w_start + local_span)))
+
             local_pg = PageTrajectories(
                 page_index=page.page_index,
-                width_mm=pw,
+                width_mm=round(local_w, 3),
                 height_mm=round(local_h, 3),
-                margin_left_mm=page.margin_left_mm,
-                margin_top_mm=max(0.0, page.margin_top_mm - w_start),
-                margin_right_mm=page.margin_right_mm,
-                margin_bottom_mm=max(0.0, page.margin_bottom_mm - (ph - (w_start + local_h))),
+                margin_left_mm=m_left,
+                margin_top_mm=m_top,
+                margin_right_mm=m_right,
+                margin_bottom_mm=m_bottom,
                 strokes=shifted_strokes,
                 ruled_baselines_mm=local_rules,
                 paper_type=page.paper_type,
@@ -316,7 +350,7 @@ def build_multipass_plan(
                     pass_index=p_idx,
                     total_passes_on_page=total_p,
                     doc_y_start_mm=round(w_start, 2),
-                    doc_y_end_mm=round(w_start + local_h, 2),
+                    doc_y_end_mm=round(w_start + local_span, 2),
                     overlap_band_mm=ov_band,
                     paper_to_plate_shift_y_mm=shift_y,
                     local_origin_x_mm=round(fit_ox, 2),

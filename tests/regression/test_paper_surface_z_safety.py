@@ -96,7 +96,7 @@ def _make_calibrated_notebook_machine(
 def test_uploaded_unsafe_handwrite_job_gcode_rejected_for_14mm_notebook() -> None:
     validator = GCodeValidator()
 
-    # Case A: Uncalibrated printer with 14mm notebook installed (exact failure scenario)
+    # Case A: Uncalibrated template with 14mm notebook STILL blocks unsafe bare-bed Z homing & pen plunge
     uncal_machine = MachineProfile(
         name="Uncalibrated 14mm Notebook",
         is_calibrated=False,
@@ -112,10 +112,9 @@ def test_uploaded_unsafe_handwrite_job_gcode_rejected_for_14mm_notebook() -> Non
     err_codes = {e.code for e in rep_uncal.errors}
     warn_codes = {w.code for w in rep_uncal.warnings}
     assert "MACHINE_UNCALIBRATED" in warn_codes
-    assert "PAPER_SURFACE_UNCALIBRATED" in err_codes
-    assert "COORDINATE_REFERENCE_LOST" in err_codes
     assert "UNSAFE_Z_HOMING_WITH_NOTEBOOK" in err_codes
     assert "PEN_BELOW_PAPER_SURFACE" in err_codes
+    assert "PEN_UP_BELOW_SURFACE" in err_codes
 
     # Case B: Properly calibrated 14mm notebook + 2mm plate ALSO rejects legacy bare-bed G-code
     cal_machine = _make_calibrated_notebook_machine(notebook_mm=14.0, plate_mm=2.0, tip_offset_mm=10.5)
@@ -183,15 +182,16 @@ def test_multiple_notebook_and_plate_heights_z_conversion_and_gcode(
 def test_missing_invalid_lost_reference_and_homing_blocks(container: ServiceContainer) -> None:
     synth = container.synthesizer.synthesize("Test missing calibration", config=SynthesisConfig())
 
-    # 1. Missing calibration on raised notebook -> GCodeGenerationError
+    # 1. Persistent profile adjusts Z dynamically for 14mm book thickness without recalibration
     uncal_nb = MachineProfile(
-        name="Uncal NB",
+        name="Persistent Profile 14mm Book",
         paper_surface=PaperSurfaceCalibration(notebook_installed=True, notebook_thickness_mm=14.0, is_calibrated=False),
     )
-    with pytest.raises(GCodeGenerationError):
-        container.gcode_generator.generate(synth, uncal_nb)
+    gen_nb = container.gcode_generator.generate(synth, uncal_nb, GCodeGenerationConfig(book_thickness_mm=14.0))
+    assert gen_nb.validation_report.is_valid
+    assert "G1 Z24.000" in gen_nb.combined_gcode
 
-    # 2. Stack height changed by >1mm after calibration -> invalidation & rejection
+    # 2. Book height changed after one-time calibration automatically adjusts Z without failing validation
     cal_m = _make_calibrated_notebook_machine(notebook_mm=14.0, plate_mm=2.0)
     changed_stack = cal_m.model_copy(
         update={
@@ -199,10 +199,15 @@ def test_missing_invalid_lost_reference_and_homing_blocks(container: ServiceCont
         }
     )
     ok_s, errs_s = changed_stack.paper_surface.validate_calibration_state()
-    assert not ok_s
-    assert "differs from calibrated stack" in errs_s[0]
+    assert ok_s, errs_s
+    gen_adj = container.gcode_generator.generate(synth, changed_stack, GCodeGenerationConfig(book_thickness_mm=19.5))
+    assert gen_adj.validation_report.is_valid
+    assert gen_adj.z_profiles_by_page[0]["pen_down_z_mm"] == pytest.approx(cal_m.effective_z_pen_down() + 5.5)
+
+    # 2b. Invalid positive pen Z offset (nozzle below pen) MUST fail
+    bad_off = cal_m.model_copy(update={"pen_offset_z_mm": 2.0})
     with pytest.raises(GCodeGenerationError):
-        container.gcode_generator.generate(synth, changed_stack)
+        container.gcode_generator.generate(synth, bad_off)
 
     # 3. Lost coordinate reference blocks generation and validator
     lost_m = cal_m.model_copy(deep=True)
@@ -223,8 +228,10 @@ def test_missing_invalid_lost_reference_and_homing_blocks(container: ServiceCont
         svc.generate_home_axes(cal_m, notebook_installed=True)
     with pytest.raises(MachineConfigError):
         svc.generate_bare_bed_home_and_level(cal_m, notebook_removed_confirmed=False, include_auto_level=True)
-    op_bare = svc.generate_bare_bed_home_and_level(cal_m, notebook_removed_confirmed=True, include_auto_level=True)
-    assert "G28 X Y Z" in op_bare.gcode_text and "G29" in op_bare.gcode_text
+    with pytest.raises(MachineConfigError):
+        svc.generate_bare_bed_home_and_level(cal_m, notebook_removed_confirmed=True, include_auto_level=True)
+    op_bare = svc.generate_bare_bed_home_and_level(cal_m, notebook_removed_confirmed=True, include_auto_level=False)
+    assert "G28 X Y Z" in op_bare.gcode_text and "G29" not in op_bare.gcode_text
 
     with pytest.raises(MachineConfigError):
         svc.generate_pen_contact_jog_move(
@@ -278,7 +285,7 @@ def test_ui_paper_surface_wizard_preflight_checklist_and_safety_status(
     wiz._go_next()  # Step 2: Bare-bed homing
     wiz._gen_step2_gcode()
     assert "G28 X Y Z" in wiz.gcode_edit.toPlainText()
-    assert "M104 S0" in wiz.gcode_edit.toPlainText()
+    assert "M104" not in wiz.gcode_edit.toPlainText()
     wiz.cb_bare_ref_done.setChecked(True)
     wiz._go_next()  # Step 3: Install material
     wiz.plate_thick_spin.setValue(2.0)
@@ -323,10 +330,14 @@ def test_ui_paper_surface_wizard_preflight_checklist_and_safety_status(
     assert pf_ok.all_passed
     assert pf_ok.btn_proceed.isEnabled()
 
-    # Check Pen, Nozzle & Notebook Safety panel displays calibrated values and no red warning
+    # Hardware calibration controls must NOT be exposed during normal G-Code generation operation;
+    # they belong strictly on Hardware Setup pages (PrinterConfigPage / CalibrationPage).
     window.navigate_to("gcode_generator")
     g_page = window._pages["gcode_generator"]
-    g_page.paper_surface_widget.refresh()
-    assert not g_page.paper_surface_widget.danger_banner.isVisible()
-    assert "26.500 mm" in g_page.paper_surface_widget.lbl_pen_down.text()
-    assert "VERIFIED" in g_page.paper_surface_widget.lbl_nozzle_clearance.text()
+    assert not hasattr(g_page, "paper_surface_widget")
+    window.navigate_to("printer_config")
+    p_page = window._pages["printer_config"]
+    p_page.paper_surface_widget.refresh()
+    assert not p_page.paper_surface_widget.danger_banner.isVisible()
+    assert "26.500 mm" in p_page.paper_surface_widget.lbl_pen_down.text()
+    assert "VERIFIED" in p_page.paper_surface_widget.lbl_nozzle_clearance.text()

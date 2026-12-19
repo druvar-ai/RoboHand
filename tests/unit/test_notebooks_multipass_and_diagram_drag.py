@@ -132,7 +132,7 @@ def test_multipass_partitioning_transforms_gcode_pause_and_simulator(
     assert len(gen.per_pass_gcode) == len(plan.passes)
     assert gen.pause_count == len(plan.checkpoints)
     assert "REPOSITION CHECKPOINT" in gen.combined_gcode
-    assert f"G0 Z{machine.safe_z_mm:.3f}" in gen.combined_gcode
+    assert f"G0 Z{machine.effective_safe_z():.3f}" in gen.combined_gcode
 
     sim = GCodeSimulator(container.gcode_validator).simulate(gen.combined_gcode, machine)
     assert sim.out_of_bounds_count == 0

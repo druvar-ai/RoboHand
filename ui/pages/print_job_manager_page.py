@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 
 from app.container import ServiceContainer
 from core.security import atomic_write_text, sanitize_filename
-from ui.dialogs.confirm_dialog import confirm_physical_export
 from ui.pages.base_page import BasePage
 
 
@@ -160,16 +159,32 @@ class PrintJobManagerPage(BasePage):
                 "Document geometry changed since G-code was generated. Regenerate & validate in G-Code Generator first.",
             )
             return
-
-        if not confirm_physical_export(
-            self,
-            is_calibrated=bool(machine.is_calibrated) if machine else False,
-            validation_valid=gen.validation_report.is_valid,
-            machine=machine,
-            validation_report=gen.validation_report,
-            gcode_outdated=st.gcode_outdated,
-        ):
+        if not st.preview_approved:
+            QMessageBox.warning(
+                self,
+                "Preview Approval Required",
+                "Inspect and approve the handwriting preview before exporting G-code.",
+            )
             return
+        if machine is not None:
+            pc = st.page_config
+            pw, ph = pc.effective_dimensions()
+            ready, reasons = self.container.gcode_validator.validate_export_readiness(
+                gen.combined_gcode,
+                machine,
+                paper_width_mm=pw,
+                paper_height_mm=ph,
+                orientation=pc.orientation,
+                is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
+                require_verified_profile=False,
+            )
+            if not ready:
+                QMessageBox.critical(
+                    self,
+                    "Export Blocked — Validation Failed",
+                    "Cannot export G-code until safety checks pass:\n\n• " + "\n• ".join(reasons),
+                )
+                return
 
         target_dir_str = QFileDialog.getExistingDirectory(
             self,

@@ -30,6 +30,7 @@ def test_landscape_orientation_stays_inside_usable_bed_bounds() -> None:
         name="Landscape Test",
         origin_x_mm=15.0,
         origin_y_mm=15.0,
+        pen_offset_x_mm=0.0,
         paper_width_mm=130.0,
         paper_height_mm=180.0,
         usable_min_x_mm=10.0,

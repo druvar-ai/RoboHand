@@ -309,7 +309,13 @@ def test_gcode_short_labels_tooltips_unambiguous_actions_and_stale_lockout(
     g_page.on_activated()
     assert g_page.validate_btn.isEnabled()
     assert g_page.sim_btn.isEnabled()
+    # Export remains locked until preview is explicitly approved
+    assert not g_page.export_btn.isEnabled()
+    assert g_page.approval_bar.isVisible()
+    st.mark_preview_approved(True)
+    g_page.on_activated()
     assert g_page.export_btn.isEnabled()
+    assert not g_page.approval_bar.isVisible()
     assert not g_page.outdated_banner.isVisible()
 
     # Moving a text block marks previously generated G-code outdated & locks Export
@@ -328,10 +334,11 @@ def test_gcode_short_labels_tooltips_unambiguous_actions_and_stale_lockout(
     assert st.gcode_outdated is True
     assert not g_page.export_btn.isEnabled()
 
-    # Regenerating produces updated G-code reflecting moved vector paths and unlocks export
+    # Regenerating produces updated G-code reflecting moved vector paths and unlocks export after approval
     gen_new = container.gcode_generator.generate(st.trajectories, st.active_machine)
     st.generated_gcode = gen_new
     st.gcode_outdated = False
+    st.mark_preview_approved(True)
     g_page.on_activated()
     assert gen_new.combined_gcode != old_code
     assert g_page.export_btn.isEnabled()

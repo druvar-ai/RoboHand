@@ -32,7 +32,7 @@ def test_navigation_manager_history_back_forward_home() -> None:
     assert nav.current == "handwriting_preview"
     assert nav.can_back
     assert not nav.can_forward
-    assert "Step 8 of 14" in nav.step_indicator_text()
+    assert "Step 8 of 12" in nav.step_indicator_text()
 
     assert nav.back() == "page_config"
     assert nav.can_back
@@ -180,7 +180,7 @@ def test_main_window_navigation_state_preservation_and_scaling_ui(
 
     assert window.btn_back.isEnabled()
     assert not window.btn_forward.isEnabled()
-    assert "Step 8 of 14" in window.step_indicator_lbl.text()
+    assert "Step 8 of 12" in window.step_indicator_lbl.text()
 
     # Scaling control on HandwritingPreviewPage updates trajectories directly
     prev_len = container.active_state.trajectories.total_writing_length_mm()

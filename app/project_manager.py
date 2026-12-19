@@ -60,14 +60,20 @@ class ActiveProjectState:
     selected_element_kind: str = ""
     selected_element_id: str = ""
     preview_zoom: float = 1.0
+    preview_approved: bool = False
     gcode_outdated: bool = False
     gcode_outdated_reason: str = ""
     editor_undo_stack: list[dict[str, Any]] = field(default_factory=list)
     editor_redo_stack: list[dict[str, Any]] = field(default_factory=list)
     dirty: bool = False
 
+    def mark_preview_approved(self, approved: bool = True) -> None:
+        """Record whether the user explicitly approved the current handwriting preview."""
+        self.preview_approved = bool(approved)
+
     def mark_gcode_outdated(self, reason: str = "Document geometry modified.") -> None:
-        """Invalidate previously generated G-code whenever document geometry or layout changes."""
+        """Invalidate preview approval and previously generated G-code whenever document geometry changes."""
+        self.preview_approved = False
         if self.generated_gcode is not None:
             self.gcode_outdated = True
             self.gcode_outdated_reason = reason
@@ -190,6 +196,7 @@ class ProjectManager:
             "selected_element_kind": str(state.selected_element_kind),
             "selected_element_id": str(state.selected_element_id),
             "preview_zoom": float(state.preview_zoom),
+            "preview_approved": bool(state.preview_approved),
             "gcode_outdated": bool(state.gcode_outdated),
             "gcode_outdated_reason": str(state.gcode_outdated_reason),
             "editor_undo_stack": state.editor_undo_stack[-20:],
@@ -274,6 +281,7 @@ class ProjectManager:
             "selected_page_index": int(state.selected_page_index),
             "selected_element_kind": str(state.selected_element_kind),
             "selected_element_id": str(state.selected_element_id),
+            "preview_approved": bool(state.preview_approved),
             "gcode_outdated": bool(state.gcode_outdated),
             "gcode_outdated_reason": str(state.gcode_outdated_reason),
         }
@@ -382,6 +390,7 @@ class ProjectManager:
             selected_page_index=int(raw.get("selected_page_index", 0) or 0),
             selected_element_kind=str(raw.get("selected_element_kind", "") or ""),
             selected_element_id=str(raw.get("selected_element_id", "") or ""),
+            preview_approved=bool(raw.get("preview_approved", False)),
             gcode_outdated=bool(raw.get("gcode_outdated", True)),
             gcode_outdated_reason=str(raw.get("gcode_outdated_reason", "Recovered from autosave snapshot.")),
             dirty=True,
@@ -517,6 +526,7 @@ class ProjectManager:
             selected_element_kind=str(manifest.get("selected_element_kind", "") or ""),
             selected_element_id=str(manifest.get("selected_element_id", "") or ""),
             preview_zoom=float(manifest.get("preview_zoom", 1.0) or 1.0),
+            preview_approved=bool(manifest.get("preview_approved", False)),
             gcode_outdated=bool(manifest.get("gcode_outdated", False)),
             gcode_outdated_reason=str(manifest.get("gcode_outdated_reason", "") or ""),
             editor_undo_stack=list(manifest.get("editor_undo_stack", []) or []),

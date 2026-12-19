@@ -222,7 +222,7 @@ def inspect_gcode_text(
         if cmd in {"M140", "M190"} and "S" in params:
             bed_temps.append(params["S"])
 
-        if cmd not in {"G0", "G1", "G4", "G21", "G28", "G90", "M0", "M25", "M84", "M117", "M204", "M400", "M104", "M140"}:
+        if cmd not in {"G0", "G1", "G4", "G21", "G28", "G90", "M0", "M25", "M84", "M117", "M204", "M400"}:
             unsupported_plotter.add(cmd)
 
     # Extract startup (up to 15 commands) and shutdown (last 10 commands)
@@ -327,7 +327,7 @@ def build_inspection_preview_gcode(
     header = [
         "; === HANDWRITE STUDIO — INSPECTION & PREVIEW EXPORT (NON-FILAMENT ANNOTATION) ===",
         f"; Printer: {machine.model_name} ({machine.name}) | Dialect: {machine.firmware_flavor} Metric Absolute",
-        f"; Heater State: Nozzle={ps.target_nozzle_temp_c}C (M104 S0), Bed={ps.target_bed_temp_c}C (M140 S0)",
+        f"; Heater State: NONE (Nozzle={ps.target_nozzle_temp_c}C, Bed={ps.target_bed_temp_c}C ambient; zero heating commands)",
         f"; Notebook Thickness={ps.notebook_thickness_mm:.2f} mm, Plate={ps.plate_thickness_mm:.2f} mm, Spacer={ps.spacer_thickness_mm:.2f} mm",
         f"; Calibrated Surface Z={ps.measured_paper_surface_z_mm:.2f} mm | Z_down={z_down:.3f} mm | Z_up={z_up:.3f} mm | NozzleClr={ps.nozzle_clearance_over_paper_at_pen_down_mm():.2f} mm",
         f"; Pages={generated.page_count if generated else 1} | Passes={generated.pass_count if generated else 1}",
@@ -367,17 +367,17 @@ def evaluate_gcode_compatibility(
 
     max_noz_t = max(insp.nozzle_temps_c, default=0.0)
     max_bed_t = max(insp.bed_temps_c, default=0.0)
-    has_wait_heat = ("M109" in insp.command_counts) or ("M190" in insp.command_counts)
-    heaters_off = (max_noz_t <= 0.0) and (max_bed_t <= 0.0) and (not has_wait_heat)
+    has_heat_cmds = any(c in insp.command_counts for c in ("M104", "M109", "M140", "M190"))
+    heaters_off = (max_noz_t <= 0.0) and (max_bed_t <= 0.0) and (not has_heat_cmds)
     heater_state = (
-        "Nozzle: 0°C (M104 S0), Bed: 0°C (M140 S0) — Both OFF"
+        "Nozzle: 0°C, Bed: 0°C — Heaters OFF (zero heating commands emitted)"
         if heaters_off
-        else f"UNSAFE HEATING DETECTED: Nozzle={max_noz_t}°C, Bed={max_bed_t}°C, Wait={has_wait_heat}"
+        else f"UNSAFE HEATING COMMANDS DETECTED: cmds={[c for c in ('M104','M109','M140','M190') if c in insp.command_counts]}, Nozzle={max_noz_t}°C, Bed={max_bed_t}°C"
     )
 
     block_reasons: list[str] = []
     if not heaters_off:
-        block_reasons.append("Heater commands >0°C or M109/M190 detected.")
+        block_reasons.append("Heating commands (M104/M109/M140/M190) are forbidden in native pen-plotter output.")
     if validation_report is not None and not validation_report.is_valid:
         block_reasons.append(f"G-code validator failed ({validation_report.error_count} error(s)).")
     if gcode_outdated:
@@ -409,16 +409,29 @@ def evaluate_gcode_compatibility(
         )
 
     ps = machine.paper_surface
-    cal_ok, cal_errs = ps.validate_calibration_state(max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm)
-    if not machine.is_calibrated or not ps.is_calibrated:
-        block_reasons.append("Pen/Nozzle and Paper Surface calibration missing.")
-    elif not cal_ok:
-        block_reasons.extend(cal_errs)
+    if not (machine.is_calibrated or machine.vertical_offset_verified or ps.is_calibrated):
+        block_reasons.append("One-time pen-to-nozzle vertical offset verification pending in Hardware Setup.")
+    elif ps.is_calibrated:
+        cal_ok, cal_errs = ps.validate_calibration_state(max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm)
+        if not cal_ok:
+            block_reasons.extend(cal_errs)
+
+    try:
+        zp = machine.resolve_z_profile()
+        eff_nb_thick = zp.book_thickness_mm
+        eff_nozzle_clr = zp.nozzle_clearance_mm
+    except Exception:
+        eff_nb_thick = ps.notebook_thickness_mm
+        eff_nozzle_clr = ps.nozzle_clearance_over_paper_at_pen_down_mm()
 
     pause_compat = (
         f"Verified firmware pause ({machine.pause_command})"
         if (machine.pause_firmware_verified and machine.pause_command in {"M0", "M25"})
-        else "Separate per-pass files required (SEPARATE_FILES; no 2s auto-resume)"
+        else (
+            f"Unverified pause command ({machine.pause_command}) — verify on physical Anycubic Kobra 2 Neo"
+            if machine.pause_command in {"M0", "M25"}
+            else "Separate per-page/pass files (SEPARATE_FILES; no unverified M0/M25 pause)"
+        )
     )
     hw_ready = (len(block_reasons) == 0) and (export_target == "native_plotter")
     if export_target != "native_plotter":
@@ -441,8 +454,8 @@ def evaluate_gcode_compatibility(
         heater_state=heater_state,
         heaters_verified_off=heaters_off,
         pen_nozzle_calibration_state=status_lbl,
-        notebook_thickness_mm=ps.notebook_thickness_mm,
-        nozzle_clearance_mm=ps.nozzle_clearance_over_paper_at_pen_down_mm(),
+        notebook_thickness_mm=eff_nb_thick,
+        nozzle_clearance_mm=eff_nozzle_clr,
         multipass_config=f"Overlap {machine.multipass_overlap_mm:.1f} mm | Mode {machine.pause_command}",
         pause_command_compatibility=pause_compat,
         hardware_execution_ready=hw_ready,

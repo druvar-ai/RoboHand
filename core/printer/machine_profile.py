@@ -10,6 +10,15 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from core.exceptions import MachineConfigError
+from core.geometry.transforms import (
+    NOMINAL_PEN_OFFSET_X_MM,
+    NOMINAL_PEN_OFFSET_Y_MM,
+    NOMINAL_PEN_OFFSET_Z_MM,
+    ZCompensationProfile,
+    compute_height_compensation_z,
+    paper_footprint_nozzle_bounds,
+    printable_area_in_page_coords,
+)
 from core.printer.paper_surface_calibration import PaperSurfaceCalibration
 from core.security import atomic_write_text
 
@@ -54,15 +63,19 @@ class MachineProfile(BaseModel):
     safety_margin_mm: float = Field(default=0.0, ge=0.0, le=50.0)
 
     # Paper corner origin on bed/plate (mm) and paper dimensions (mm)
-    origin_x_mm: float = Field(default=15.0, ge=0.0)
+    # Default origin_x_mm=75.0 aligns paper left edge with usable_min_x(10.0) + nominal pen offset(+65.0)
+    origin_x_mm: float = Field(default=75.0, ge=0.0)
     origin_y_mm: float = Field(default=10.0, ge=0.0)
     paper_width_mm: float = Field(default=148.0, gt=10.0, le=600.0)
     paper_height_mm: float = Field(default=200.0, gt=10.0, le=800.0)
     paper_thickness_mm: float = Field(default=0.10, ge=0.0, le=5.0)
+    paper_surface_reference_mm: float = Field(default=0.0, ge=-5.0, le=150.0)
 
-    # Pen mount coordinate offsets relative to nozzle reference (mm)
-    pen_offset_x_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
-    pen_offset_y_mm: float = Field(default=0.0, ge=-150.0, le=150.0)
+    # Signed pen-tip offsets relative to nozzle tip (mm): pen_world = nozzle_world + offset
+    pen_mounting_orientation: str = "Right of Nozzle (+X Side Clamp)"
+    pen_offset_x_mm: float = Field(default=NOMINAL_PEN_OFFSET_X_MM, ge=-150.0, le=150.0)
+    pen_offset_y_mm: float = Field(default=NOMINAL_PEN_OFFSET_Y_MM, ge=-150.0, le=150.0)
+    pen_offset_z_mm: float = Field(default=NOMINAL_PEN_OFFSET_Z_MM, ge=-60.0, le=60.0)
 
     # Multi-pass notebook repositioning & safe pause settings
     pause_firmware_verified: bool = False
@@ -73,7 +86,14 @@ class MachineProfile(BaseModel):
     top_edge_alignment_y_mm: float = Field(default=0.0, ge=-50.0, le=50.0)
     bottom_edge_alignment_y_mm: float = Field(default=0.0, ge=-50.0, le=50.0)
 
-    # Z-axis pen control heights (mm)
+    # Z-axis pen control heights & persistent offset verification (mm)
+    pen_lift_height_mm: float = Field(default=5.0, ge=1.5, le=80.0)
+    safe_travel_lift_mm: float = Field(default=12.0, ge=2.0, le=120.0)
+    writing_pressure_offset_mm: float = Field(default=0.0, ge=-3.0, le=5.0)
+    vertical_offset_verified: bool = False
+    verified_at: str | None = None
+    verification_notes: str = ""
+
     safe_z_mm: float = Field(default=15.0, ge=2.0, le=200.0)
     z_pen_up_mm: float = Field(default=6.0, ge=0.5, le=100.0)
     z_pen_down_mm: float = Field(default=1.5, ge=0.0, le=100.0)
@@ -91,20 +111,19 @@ class MachineProfile(BaseModel):
     max_accel_xy_mm_s2: float = Field(default=1500.0, gt=50.0, le=10000.0)
     max_accel_z_mm_s2: float = Field(default=200.0, gt=10.0, le=2000.0)
 
-    # Configurable start/end G-code (no heating, no extrusion, no firmware Z-offset writes)
+    # Configurable start/end G-code (XYZ only: NO heating M104/M109/M140/M190, NO auto-probe G29, NO extrusion E)
     start_gcode_lines: list[str] = Field(
         default_factory=lambda: [
             "G21 ; Set units to millimeters",
             "G90 ; Absolute positioning",
-            "G28 X Y Z ; Home axes (ensure pen mount clears bed clips)",
-            "G0 Z15.000 F600 ; Move to safe Z travel height",
+            "G0 Z15.000 F600 ; Lift to safe Z travel height before XY rapid",
         ]
     )
     end_gcode_lines: list[str] = Field(
         default_factory=lambda: [
             "G0 Z15.000 F600 ; Raise pen to safe Z",
-            "G0 X0.000 Y200.000 F3000 ; Present paper forward",
-            "M84 ; Disable stepper motors",
+            "G0 X10.000 Y200.000 F3000 ; Park carriage safely",
+            "M400 ; Wait for buffered moves to complete",
         ]
     )
 
@@ -122,6 +141,8 @@ class MachineProfile(BaseModel):
             raise ValueError("safe_z_mm must be >= z_pen_up_mm")
         if self.z_pen_down_mm < self.min_allowed_z_mm:
             raise ValueError("z_pen_down_mm cannot be lower than min_allowed_z_mm")
+        if self.safe_travel_lift_mm < self.pen_lift_height_mm:
+            raise ValueError("safe_travel_lift_mm must be >= pen_lift_height_mm")
         if self.writing_speed_mm_min > self.max_xy_speed_mm_min:
             raise ValueError("writing_speed_mm_min exceeds max_xy_speed_mm_min")
         if self.travel_speed_mm_min > self.max_xy_speed_mm_min:
@@ -130,80 +151,190 @@ class MachineProfile(BaseModel):
             raise ValueError("z_speed_mm_min exceeds max_z_speed_mm_min")
         return self
 
-    def effective_z_pen_down(self) -> float:
-        """Compute effective pen-down Z coordinate using PaperSurfaceCalibration when active."""
+    def effective_pen_lift_height_mm(self) -> float:
+        """Return configured pen lift height above writing contact (mm)."""
         if self.paper_surface.is_calibrated:
-            z_val = self.paper_surface.effective_pen_down_z()
-            if z_val < self.min_allowed_z_mm or z_val > self.max_z_mm:
-                raise MachineConfigError(
-                    f"Calibrated pen-down Z ({z_val:.3f} mm) is outside machine limits [{self.min_allowed_z_mm}, {self.max_z_mm}]."
-                )
-            return round(z_val, 3)
+            return round(max(self.pen_lift_height_mm, self.paper_surface.pen_up_clearance_mm), 3)
+        return round(self.pen_lift_height_mm, 3)
 
-        z_val = self.z_pen_down_mm + self.paper_thickness_mm + self.z_offset_adjustment_mm
-        if z_val < self.min_allowed_z_mm or z_val >= self.z_pen_up_mm:
-            raise MachineConfigError(
-                f"Computed effective pen-down Z ({z_val:.3f} mm) is unsafe or >= pen-up Z ({self.z_pen_up_mm:.3f} mm)."
-            )
-        return round(z_val, 3)
-
-    def effective_z_pen_up(self) -> float:
-        """Compute effective pen-up clearance Z coordinate."""
+    def effective_safe_travel_lift_mm(self) -> float:
+        """Return configured safe travel clearance above writing contact (mm)."""
         if self.paper_surface.is_calibrated:
-            return round(self.paper_surface.effective_pen_up_z(), 3)
-        return round(self.z_pen_up_mm, 3)
+            return round(max(self.safe_travel_lift_mm, self.paper_surface.safe_travel_clearance_mm, self.effective_pen_lift_height_mm()), 3)
+        return round(max(self.safe_travel_lift_mm, self.effective_pen_lift_height_mm()), 3)
 
-    def effective_safe_z(self) -> float:
-        """Compute effective safe rapid travel Z height clearing paper, notebook, and clips."""
-        if self.paper_surface.is_calibrated:
-            return round(self.paper_surface.effective_safe_travel_z(), 3)
-        return round(max(self.safe_z_mm, self.z_pen_up_mm), 3)
+    def effective_writing_pressure_offset_mm(self) -> float:
+        """Return configured writing height/pressure fine offset (mm)."""
+        if self.paper_surface.is_calibrated and abs(self.paper_surface.pen_down_contact_offset_mm) > 1e-6:
+            return round(self.paper_surface.pen_down_contact_offset_mm, 3)
+        if abs(self.writing_pressure_offset_mm) > 1e-6:
+            return round(self.writing_pressure_offset_mm, 3)
+        return round(self.z_offset_adjustment_mm, 3)
 
-    def startup_sequence_for_job(self, *, decimal_places: int = 3) -> list[str]:
-        """Return safe job startup G-code: heaters OFF (0C), bare-bed home only when empty, NO G28 Z with notebook."""
-        dp = decimal_places
-        z_safe = self.effective_safe_z()
+    def resolve_z_profile(self, book_thickness_mm: float | None = None) -> ZCompensationProfile:
+        """Authoritatively compute surface Z, pen-down Z, pen-up Z, and safe travel Z for a book thickness.
+
+        Uses the persistent printer profile's pen-to-nozzle vertical offset and mounting geometry
+        without requiring hardware recalibration when book/page thickness changes.
+        """
         ps = self.paper_surface
-        heaters_off = [
-            "M104 S0 ; Ensure nozzle heater OFF (0C)",
-            "M140 S0 ; Ensure heated bed OFF (0C)",
+        if not math.isfinite(self.pen_offset_z_mm) or self.pen_offset_z_mm >= 0.0:
+            raise MachineConfigError(
+                f"Invalid pen vertical offset ({self.pen_offset_z_mm:+.2f} mm): "
+                "pen tip must extend below nozzle tip (negative Z)."
+            )
+
+        plate_stack = ps.plate_thickness_mm + ps.spacer_thickness_mm + ps.additional_mounting_height_mm
+        if book_thickness_mm is not None:
+            eff_book = float(book_thickness_mm)
+        elif ps.is_calibrated or ps.is_raised_surface_active():
+            eff_book = float(ps.notebook_thickness_mm if (ps.notebook_installed or ps.surface_mode == "raised_notebook") else 0.0)
+        else:
+            eff_book = float(self.paper_thickness_mm)
+
+        if not math.isfinite(eff_book) or eff_book < 0.0:
+            raise MachineConfigError(f"Invalid book/page thickness ({eff_book} mm): must be >= 0.0 mm.")
+
+        if ps.is_calibrated:
+            if ps.coordinate_reference_lost:
+                raise MachineConfigError(
+                    ps.reference_lost_reason or "Machine coordinate reference lost. Re-verify reference before running."
+                )
+            if ps.calibrated_stack_total_mm <= 0.0 and not ps.notebook_installed and ps.surface_mode == "flat_sheet":
+                base_surface = ps.measured_paper_surface_z_mm
+                delta = eff_book - base_surface if book_thickness_mm is not None else 0.0
+            else:
+                delta = (plate_stack + eff_book) - ps.calibrated_stack_total_mm
+
+            surface_z = round(max(0.0, ps.bare_bed_z_reference_mm + ps.measured_paper_surface_z_mm + delta), 3)
+            pen_down_z = round(ps.pen_contact_z_mm + ps.pen_down_contact_offset_mm + delta, 3)
+            lift_h = max(self.pen_lift_height_mm, ps.pen_up_clearance_mm)
+            safe_h = max(lift_h, self.safe_travel_lift_mm, ps.safe_travel_clearance_mm)
+            pen_up_z = round(max(ps.pen_up_z_mm + delta, pen_down_z + lift_h), 3)
+            safe_z = round(max(ps.safe_travel_z_mm + delta, pen_up_z, pen_down_z + safe_h), 3)
+            nozzle_clr = round(pen_down_z - surface_z, 3)
+            mount_clr = round(nozzle_clr - ps.mount_lowest_body_below_nozzle_mm, 3)
+
+            if ps.enforce_nozzle_clearance and nozzle_clr < ps.min_nozzle_clearance_mm - 0.05:
+                raise MachineConfigError(
+                    f"Nozzle-to-paper clearance ({nozzle_clr:.2f} mm) is below required "
+                    f"{ps.min_nozzle_clearance_mm:.1f} mm."
+                )
+            if pen_down_z < self.min_allowed_z_mm or safe_z > self.max_z_mm:
+                raise MachineConfigError(
+                    f"Computed Z range [{pen_down_z:.2f}, {safe_z:.2f}] for book thickness {eff_book:.1f} mm "
+                    f"falls outside printer limits [{self.min_allowed_z_mm:.1f}, {self.max_z_mm:.1f}] mm."
+                )
+            return ZCompensationProfile(
+                book_thickness_mm=round(eff_book, 3),
+                surface_z_mm=surface_z,
+                pen_offset_z_mm=round(self.pen_offset_z_mm, 3),
+                writing_pressure_offset_mm=round(ps.pen_down_contact_offset_mm, 3),
+                pen_down_z_mm=pen_down_z,
+                pen_up_z_mm=pen_up_z,
+                safe_travel_z_mm=safe_z,
+                nozzle_clearance_mm=nozzle_clr,
+                mount_clearance_mm=mount_clr,
+            )
+
+        min_clr = (
+            min(ps.min_nozzle_clearance_mm, abs(self.pen_offset_z_mm))
+            if (ps.enforce_nozzle_clearance and self.vertical_offset_verified)
+            else 2.5
+        )
+        try:
+            return compute_height_compensation_z(
+                reference_z_mm=self.paper_surface_reference_mm,
+                plate_stack_mm=plate_stack,
+                book_thickness_mm=eff_book,
+                pen_offset_z_mm=self.pen_offset_z_mm,
+                writing_pressure_offset_mm=self.effective_writing_pressure_offset_mm(),
+                pen_lift_height_mm=self.effective_pen_lift_height_mm(),
+                safe_travel_lift_mm=self.effective_safe_travel_lift_mm(),
+                mount_lowest_body_below_nozzle_mm=ps.mount_lowest_body_below_nozzle_mm,
+                min_nozzle_clearance_mm=min_clr,
+                min_z_mm=self.min_allowed_z_mm,
+                max_z_mm=self.max_z_mm,
+            )
+        except ValueError as exc:
+            raise MachineConfigError(str(exc)) from exc
+
+    def effective_z_pen_down(self, book_thickness_mm: float | None = None) -> float:
+        """Compute effective pen-down Z coordinate using PaperSurfaceCalibration or configured offset transform."""
+        return self.resolve_z_profile(book_thickness_mm).pen_down_z_mm
+
+    def effective_z_pen_up(self, book_thickness_mm: float | None = None) -> float:
+        """Compute effective pen-up clearance Z coordinate."""
+        return self.resolve_z_profile(book_thickness_mm).pen_up_z_mm
+
+    def effective_safe_z(self, book_thickness_mm: float | None = None) -> float:
+        """Compute effective safe rapid travel Z height clearing paper, notebook, and clips."""
+        return max(self.safe_z_mm, self.resolve_z_profile(book_thickness_mm).safe_travel_z_mm)
+
+    def startup_sequence_for_job(
+        self,
+        *,
+        decimal_places: int = 3,
+        book_thickness_mm: float | None = None,
+    ) -> list[str]:
+        """Return safe native pen-plotter startup G-code: XYZ only, ZERO heating commands, ZERO G29 auto-level."""
+        dp = decimal_places
+        z_safe = self.effective_safe_z(book_thickness_mm=book_thickness_mm)
+        ps = self.paper_surface
+        has_book = book_thickness_mm is not None and book_thickness_mm > 1.0
+        header_notes = [
+            "; Native Pen-Plotter Startup (Anycubic Kobra 2 Neo)",
+            "; Heaters DISABLED (0C ambient; zero heater commands); Extrusion DISABLED; Auto-level DISABLED",
         ]
-        if ps.is_raised_surface_active() or ps.is_calibrated:
+        if ps.is_raised_surface_active() or ps.is_calibrated or has_book or self.vertical_offset_verified:
             lines = [
-                *heaters_off,
+                *header_notes,
                 "G21 ; Set units to millimeters",
                 "G90 ; Absolute positioning",
-                f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift to calibrated safe travel Z (NO G28 Z)",
+                f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift to safe travel Z",
             ]
-            if not ps.notebook_installed and not ps.is_raised_surface_active():
+            if not ps.notebook_installed and not ps.is_raised_surface_active() and not has_book:
                 lines.append("G28 X Y Z ; Bare-bed home axes (verified bed clear)")
                 lines.append(f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Re-establish safe Z clearance")
             elif ps.allow_xy_homing_with_notebook and not ps.xy_homing_obstructed:
                 lines.append("G28 X Y ; Safe XY-only home after verified pen-mount & notebook clearance (Z untouched)")
             return lines
-        # Ensure heaters remain off even on legacy flat-sheet simulation startup
+
+        # Filter out any heating, probing, or unsafe bare-bed Z homing commands on non-calibrated template startup
         filtered_start = [
             ln for ln in self.start_gcode_lines
-            if not ln.strip().upper().startswith(("M104", "M140", "M109", "M190"))
+            if not ln.strip().upper().startswith(("M104", "M140", "M109", "M190", "G29", "M420", "G28"))
         ]
-        return [*heaters_off, *filtered_start]
+        if not any(ln.strip().upper().startswith("G21") for ln in filtered_start):
+            filtered_start.insert(0, "G21 ; Set units to millimeters")
+        if not any(ln.strip().upper().startswith("G90") for ln in filtered_start):
+            filtered_start.insert(1, "G90 ; Absolute positioning")
+        filtered_start = [
+            ln for ln in filtered_start if "Z" not in ln.upper().split(";")[0]
+        ]
+        filtered_start.append(f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift to safe travel Z")
+        return [*header_notes, *filtered_start]
 
-    def end_sequence_for_job(self, *, decimal_places: int = 3) -> list[str]:
-        """Return safe shutdown G-code: lift pen to calibrated safe Z, heaters OFF (0C), preserve reference."""
+    def end_sequence_for_job(
+        self,
+        *,
+        decimal_places: int = 3,
+        book_thickness_mm: float | None = None,
+    ) -> list[str]:
+        """Return safe shutdown G-code: lift pen to safe Z, park cleanly, NO heating commands, preserve ref."""
         dp = decimal_places
-        z_safe = self.effective_safe_z()
+        z_safe = self.effective_safe_z(book_thickness_mm=book_thickness_mm)
         ux0, _, _, uy1 = self.effective_usable_bounds()
         lines = [
-            f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift pen to calibrated safe travel Z height",
-            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{min(3000.0, self.travel_speed_mm_min):.0f} ; Move to verified safe present position",
+            f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift pen to safe travel Z height",
+            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{min(3000.0, self.travel_speed_mm_min):.0f} ; Move carriage to safe park position",
             "M400 ; Wait for buffered moves to complete",
-            "M104 S0 ; Keep nozzle heater OFF (0C)",
-            "M140 S0 ; Keep bed heater OFF (0C)",
         ]
-        if not self.preserve_coordinate_reference_on_end and not self.paper_surface.is_raised_surface_active():
+        has_book = book_thickness_mm is not None and book_thickness_mm > 1.0
+        if not self.preserve_coordinate_reference_on_end and not self.paper_surface.is_raised_surface_active() and not has_book:
             lines.append("M84 ; Disable stepper motors (re-verify coordinate reference next run)")
         else:
-            lines.append("; Steppers held / coordinate reference preserved (no G28 Z during shutdown)")
+            lines.append("; Steppers held / coordinate reference preserved (no heaters, no Z homing during shutdown)")
         return lines
 
     def effective_usable_bounds(self) -> tuple[float, float, float, float]:
@@ -288,21 +419,106 @@ class MachineProfile(BaseModel):
             and self.usable_min_y_mm <= y_mm <= self.usable_max_y_mm
         )
 
-    def paper_fits_usable_area(self) -> tuple[bool, str]:
-        """Check whether the configured paper + origin + pen offset fits in usable area."""
-        min_x = self.origin_x_mm + self.paper_start_x_mm + self.pen_offset_x_mm
-        max_x = min_x + self.paper_width_mm
-        min_y = self.origin_y_mm + self.paper_start_y_mm + self.pen_offset_y_mm
-        max_y = min_y + self.paper_height_mm
+    def is_point_within_effective_bounds(self, x_mm: float, y_mm: float) -> bool:
         ux0, uy0, ux1, uy1 = self.effective_usable_bounds()
-        if min_x < ux0 or max_x > ux1 or min_y < uy0 or max_y > uy1:
+        return ux0 - 1e-6 <= x_mm <= ux1 + 1e-6 and uy0 - 1e-6 <= y_mm <= uy1 + 1e-6
+
+    def printable_area_in_page_coords(
+        self,
+        *,
+        paper_width_mm: float,
+        paper_height_mm: float,
+        orientation: Literal["portrait", "landscape"] = "portrait",
+    ) -> tuple[float, float, float, float]:
+        """Map the printer's effective usable nozzle bounds into page coordinates (px0, py0, px1, py1)."""
+        return printable_area_in_page_coords(
+            usable_bounds=self.effective_usable_bounds(),
+            paper_width_mm=paper_width_mm,
+            paper_height_mm=paper_height_mm,
+            origin_x_mm=self.origin_x_mm + self.paper_start_x_mm,
+            origin_y_mm=self.origin_y_mm + self.paper_start_y_mm,
+            pen_offset_x_mm=self.pen_offset_x_mm,
+            pen_offset_y_mm=self.pen_offset_y_mm,
+            orientation=orientation,
+        )
+
+    def nominal_vs_calibrated_deltas(self) -> dict[str, tuple[float, float, float]]:
+        """Return (nominal, current, delta) comparison for pen offsets and primary Z/reference fields."""
+        return {
+            "offset_x_mm": (
+                NOMINAL_PEN_OFFSET_X_MM,
+                round(self.pen_offset_x_mm, 3),
+                round(self.pen_offset_x_mm - NOMINAL_PEN_OFFSET_X_MM, 3),
+            ),
+            "offset_y_mm": (
+                NOMINAL_PEN_OFFSET_Y_MM,
+                round(self.pen_offset_y_mm, 3),
+                round(self.pen_offset_y_mm - NOMINAL_PEN_OFFSET_Y_MM, 3),
+            ),
+            "offset_z_mm": (
+                NOMINAL_PEN_OFFSET_Z_MM,
+                round(self.pen_offset_z_mm, 3),
+                round(self.pen_offset_z_mm - NOMINAL_PEN_OFFSET_Z_MM, 3),
+            ),
+            "paper_surface_reference_mm": (
+                0.0,
+                round(self.paper_surface_reference_mm, 3),
+                round(self.paper_surface_reference_mm, 3),
+            ),
+            "notebook_thickness_mm": (
+                14.0,
+                round(self.paper_surface.notebook_thickness_mm, 3),
+                round(self.paper_surface.notebook_thickness_mm - 14.0, 3),
+            ),
+            "pen_down_z_mm": (
+                round(abs(NOMINAL_PEN_OFFSET_Z_MM), 3),
+                round(self.effective_z_pen_down(), 3),
+                round(self.effective_z_pen_down() - abs(NOMINAL_PEN_OFFSET_Z_MM), 3),
+            ),
+            "pen_up_z_mm": (
+                round(abs(NOMINAL_PEN_OFFSET_Z_MM) + 5.0, 3),
+                round(self.effective_z_pen_up(), 3),
+                round(self.effective_z_pen_up() - (abs(NOMINAL_PEN_OFFSET_Z_MM) + 5.0), 3),
+            ),
+        }
+
+    def paper_fits_usable_area(
+        self,
+        orientation: Literal["portrait", "landscape"] = "portrait",
+        *,
+        paper_width_mm: float | None = None,
+        paper_height_mm: float | None = None,
+    ) -> tuple[bool, str]:
+        """Check whether required nozzle-carriage travel (after signed pen XY offsets) fits usable area."""
+        if paper_width_mm is not None and paper_height_mm is not None:
+            eff_w, eff_h = float(paper_width_mm), float(paper_height_mm)
+        elif orientation == "landscape":
+            eff_w, eff_h = float(self.paper_height_mm), float(self.paper_width_mm)
+        else:
+            eff_w, eff_h = float(self.paper_width_mm), float(self.paper_height_mm)
+
+        nx0, ny0, nx1, ny1 = paper_footprint_nozzle_bounds(
+            paper_width_mm=eff_w,
+            paper_height_mm=eff_h,
+            origin_x_mm=self.origin_x_mm + self.paper_start_x_mm,
+            origin_y_mm=self.origin_y_mm + self.paper_start_y_mm,
+            pen_offset_x_mm=self.pen_offset_x_mm,
+            pen_offset_y_mm=self.pen_offset_y_mm,
+            orientation=orientation,
+        )
+        ux0, uy0, ux1, uy1 = self.effective_usable_bounds()
+        if nx0 < ux0 - 1e-6 or nx1 > ux1 + 1e-6 or ny0 < uy0 - 1e-6 or ny1 > uy1 + 1e-6:
             return (
                 False,
-                f"Paper footprint X[{min_x:.1f}, {max_x:.1f}] Y[{min_y:.1f}, {max_y:.1f}] exceeds "
-                f"effective usable area X[{ux0:.1f}, {ux1:.1f}] Y[{uy0:.1f}, {uy1:.1f}] "
+                f"Transformed nozzle carriage travel X[{nx0:.1f}, {nx1:.1f}] Y[{ny0:.1f}, {ny1:.1f}] "
+                f"(pen offset X={self.pen_offset_x_mm:+.1f}, Y={self.pen_offset_y_mm:+.1f}) exceeds "
+                f"effective usable travel X[{ux0:.1f}, {ux1:.1f}] Y[{uy0:.1f}, {uy1:.1f}] "
                 f"(Plate: {self.plate_x_mm:.0f}×{self.plate_y_mm:.0f} mm).",
             )
-        return (True, f"Paper fits inside single-pass effective usable area ({ux1 - ux0:.1f} × {uy1 - uy0:.1f} mm).")
+        return (
+            True,
+            f"Paper fits single pass within effective usable nozzle travel ({ux1 - ux0:.1f} × {uy1 - uy0:.1f} mm).",
+        )
 
     def save_json(self, path: Path) -> Path:
         return atomic_write_text(path, self.model_dump_json(indent=2))

@@ -14,11 +14,21 @@ class GCodeGenerationConfig(BaseModel):
     writing_speed_mm_min: float | None = Field(default=None, gt=0.0)
     travel_speed_mm_min: float | None = Field(default=None, gt=0.0)
     z_speed_mm_min: float | None = Field(default=None, gt=0.0)
+    book_thickness_mm: float | None = Field(default=None, ge=0.0, le=80.0)
+    page_turn_thickness_delta_mm: float = Field(default=0.0, ge=-5.0, le=5.0)
+    per_page_thickness_mm: dict[int, float] = Field(default_factory=dict)
     include_page_pause: bool = True
     enable_multipass: bool = True
     emit_accel_limits: bool = False
     decimal_places: int = Field(default=3, ge=2, le=4)
     min_segment_length_mm: float = Field(default=0.02, ge=0.0, le=1.0)
+
+    def book_thickness_for_page(self, page_index: int, *, fallback_mm: float = 0.0) -> float:
+        """Resolve effective book/page thickness (mm) for a 0-based page index."""
+        if page_index in self.per_page_thickness_mm:
+            return round(max(0.0, float(self.per_page_thickness_mm[page_index])), 3)
+        base = fallback_mm if self.book_thickness_mm is None else float(self.book_thickness_mm)
+        return round(max(0.0, base + max(0, page_index) * float(self.page_turn_thickness_delta_mm)), 3)
 
 
 class ValidationIssue(BaseModel):
@@ -64,6 +74,8 @@ class GeneratedGCode(BaseModel):
     per_page_gcode: list[str] = Field(default_factory=list)
     per_pass_gcode: list[str] = Field(default_factory=list)
     multipass_plan: dict[str, Any] = Field(default_factory=dict)
+    z_profiles_by_page: list[dict[str, float]] = Field(default_factory=list)
+    pause_command_used: str = "SEPARATE_FILES"
     validation_report: ValidationReport
     page_count: int = 1
     pass_count: int = 1

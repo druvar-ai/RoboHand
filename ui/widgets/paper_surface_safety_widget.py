@@ -46,7 +46,8 @@ class PaperSurfaceSafetyWidget(QGroupBox):
 
         self.lbl_status = QLabel("Not calibrated")
         self.lbl_status.setStyleSheet("font-weight: 700;")
-        self.lbl_heaters = QLabel("Nozzle: 0°C (M104 S0) | Bed: 0°C (M140 S0)")
+        self.lbl_heaters = QLabel("Nozzle: 0°C | Bed: 0°C (Zero heating commands emitted)")
+        self.lbl_offsets = QLabel("-")
         self.lbl_notebook_thick = QLabel("-")
         self.lbl_plate_thick = QLabel("-")
         self.lbl_spacer_thick = QLabel("-")
@@ -60,11 +61,12 @@ class PaperSurfaceSafetyWidget(QGroupBox):
 
         form.addRow("Calibration State:", self.lbl_status)
         form.addRow("Heater Targets:", self.lbl_heaters)
+        form.addRow("Pen Offsets (vs Nozzle):", self.lbl_offsets)
         form.addRow("Notebook Thickness:", self.lbl_notebook_thick)
         form.addRow("Plate Thickness:", self.lbl_plate_thick)
         form.addRow("Spacer / Extra Thickness:", self.lbl_spacer_thick)
-        form.addRow("Paper Surface Height:", self.lbl_surface_z)
-        form.addRow("Pen-to-Nozzle Separation:", self.lbl_pen_nozzle_sep)
+        form.addRow("Paper Surface Ref:", self.lbl_surface_z)
+        form.addRow("Pen Extension Below Nozzle:", self.lbl_pen_nozzle_sep)
         form.addRow("Nozzle-to-Paper Clearance:", self.lbl_nozzle_clearance)
         form.addRow("Pen-Down Coordinate:", self.lbl_pen_down)
         form.addRow("Pen-Up Coordinate:", self.lbl_pen_up)
@@ -112,14 +114,17 @@ class PaperSurfaceSafetyWidget(QGroupBox):
         )
         self.lbl_status.setText(status_label)
         self.lbl_heaters.setText(
-            f"Nozzle: {ps.target_nozzle_temp_c}°C (M104 S0) | Bed: {ps.target_bed_temp_c}°C (M140 S0)"
+            f"Nozzle: {ps.target_nozzle_temp_c}°C | Bed: {ps.target_bed_temp_c}°C (Heaters uncommanded)"
+        )
+        self.lbl_offsets.setText(
+            f"X={m.pen_offset_x_mm:+.1f} mm, Y={m.pen_offset_y_mm:+.1f} mm, Z={m.pen_offset_z_mm:+.1f} mm"
         )
 
         est_tag = "" if ps.is_calibrated else " (initial user estimate)"
         self.lbl_notebook_thick.setText(f"{ps.notebook_thickness_mm:.2f} mm ({ps.notebook_preset_name}){est_tag}")
         self.lbl_plate_thick.setText(f"{ps.plate_thickness_mm:.2f} mm")
         self.lbl_spacer_thick.setText(f"{ps.spacer_thickness_mm:.2f} mm + {ps.additional_mounting_height_mm:.2f} mm extra")
-        self.lbl_surface_z.setText(f"{ps.measured_paper_surface_z_mm:.2f} mm (Bare Bed Ref: {ps.bare_bed_z_reference_mm:.2f} mm)")
+        self.lbl_surface_z.setText(f"{ps.measured_paper_surface_z_mm:.2f} mm (Ref: {m.paper_surface_reference_mm:.2f} mm)")
         self.lbl_pen_nozzle_sep.setText(f"{ps.effective_pen_extension_below_nozzle_mm():.2f} mm")
 
         clr = ps.nozzle_clearance_over_paper_at_pen_down_mm()

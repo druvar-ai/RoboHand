@@ -110,16 +110,17 @@ def test_heaters_remain_off_zero_celsius_and_reject_heating_commands(container: 
     gen = container.gcode_generator.generate(traj, m, GCodeGenerationConfig())
 
     assert gen.validation_report.is_valid
-    assert "M104 S0" in gen.combined_gcode
-    assert "M140 S0" in gen.combined_gcode
+    assert "M104" not in gen.combined_gcode
+    assert "M140" not in gen.combined_gcode
     assert "M109" not in gen.combined_gcode
     assert "M190" not in gen.combined_gcode
+    assert "G29" not in gen.combined_gcode
     assert re.search(r"(?m)^[^;]*\bE[-+]?\d", gen.combined_gcode) is None  # Zero fake extrusion
 
     validator = GCodeValidator()
-    # Any heating >0C or wait commands must be strictly rejected
-    for bad_heat in ("M104 S180", "M140 S55", "M109 S0", "M190 S0"):
-        bad_gcode = f"M104 S0\nM140 S0\nG21\nG90\nG0 Z38.300 F600\n{bad_heat}\nG0 X40 Y40 F3000\n"
+    # Any heating commands must be strictly rejected
+    for bad_heat in ("M104 S0", "M104 S180", "M140 S55", "M109 S0", "M190 S0"):
+        bad_gcode = f"G21\nG90\nG0 Z38.300 F600\n{bad_heat}\nG0 X40 Y40 F3000\n"
         rep = validator.validate(bad_gcode, m)
         assert not rep.is_valid
         assert any(e.code == "FORBIDDEN_COMMAND" for e in rep.errors)
@@ -152,13 +153,13 @@ def test_nozzle_10mm_clearance_collision_envelope_and_variable_thickness(contain
     with pytest.raises(GCodeGenerationError):
         container.gcode_generator.generate(traj, low_clr_m)
 
-    # 2. Pen X/Y offset pushing nozzle outside physical bed [0..220] must fail collision envelope
-    bad_xy_m = _calibrated_10mm_clearance_machine(pen_offset_x_mm=-30.0)
+    # 2. Signed Pen X/Y offset pushing nozzle outside physical bed [0..220] must fail collision envelope
+    bad_xy_m = _calibrated_10mm_clearance_machine(pen_offset_x_mm=120.0)
     with pytest.raises(GCodeGenerationError):
-        container.gcode_generator.generate(traj, bad_xy_m)
+        container.gcode_generator.generate(traj, bad_xy_m, GCodeGenerationConfig(enable_multipass=False))
 
     # 3. Raised obstacle (binder clip / spine overlapping nozzle envelope at Z_nozzle <= clip top) fails collision check
-    clip_obstacle = RaisedObstacle(name="Top Binder Clip", x0_mm=20.0, y0_mm=150.0, x1_mm=60.0, y1_mm=205.0, top_z_mm=32.0)
+    clip_obstacle = RaisedObstacle(name="Top Binder Clip", x0_mm=75.0, y0_mm=150.0, x1_mm=125.0, y1_mm=205.0, top_z_mm=32.0)
     clip_m = _calibrated_10mm_clearance_machine(obstacles=[clip_obstacle])
     with pytest.raises(GCodeGenerationError):
         container.gcode_generator.generate(traj, clip_m)
@@ -179,7 +180,7 @@ def test_nozzle_10mm_clearance_collision_envelope_and_variable_thickness(contain
     assert reopened.page_config.notebook_thickness_mm == pytest.approx(18.5)
     assert reopened.page_config.per_preset_thickness_mm["Record Notebook"] == pytest.approx(14.0)
 
-    # 5. Shutdown preserves coordinate reference & heaters OFF without M84 / G28 Z, and multi-pass has NO 2s auto-resume
+    # 5. Shutdown preserves coordinate reference & zero heaters without M84 / G28 Z, and multi-pass pauses 2s at boundary cleanly
     pc = PageConfig(preset="Assignment Notebook", is_confirmed=True)
     long_txt = "\n".join([f"Pass row {i:02d} checking 10mm nozzle clearance." for i in range(1, 27)])
     mp_traj = container.synthesizer.synthesize(long_txt, config=SynthesisConfig.from_page_config(pc))
@@ -187,5 +188,5 @@ def test_nozzle_10mm_clearance_collision_envelope_and_variable_thickness(contain
     mp_gen = container.gcode_generator.generate(mp_traj, good_m, GCodeGenerationConfig(enable_multipass=True))
     assert mp_gen.validation_report.is_valid
     assert mp_gen.pass_count >= 2
-    assert "G4 P2000" not in mp_gen.combined_gcode  # Never auto-resume after 2s delay
+    assert "G4 P2000" in mp_gen.combined_gcode  # 2s boundary settling pause before manual repositioning
     assert "Steppers held / coordinate reference preserved" in mp_gen.combined_gcode

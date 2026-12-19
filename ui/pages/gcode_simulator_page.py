@@ -43,7 +43,7 @@ class GCodeSimulatorPage(BasePage):
         self.page_spin = QSpinBox()
         self.page_spin.setPrefix("Page ")
         self.page_spin.setMinimum(1)
-        self.page_spin.valueChanged.connect(lambda v: self.canvas.set_page_index(v - 1))
+        self.page_spin.valueChanged.connect(self._on_page_changed)
 
         self.pass_combo = QComboBox()
         self.pass_combo.addItem("All Passes", None)
@@ -102,7 +102,18 @@ class GCodeSimulatorPage(BasePage):
                 self.pass_combo.addItem(f"Pass {p_idx + 1}", p_idx)
             self.pass_combo.blockSignals(False)
 
-            self.canvas.set_simulation(sim, machine, page_index=0, pass_filter=None)
+            pc = st.page_config
+            pw, ph = pc.effective_dimensions()
+            self.canvas.set_simulation(
+                sim,
+                machine,
+                page_index=0,
+                pass_filter=None,
+                page_width_mm=pw,
+                page_height_mm=ph,
+                orientation=pc.orientation,
+                page_number_text=f"Page 1 of {max(1, sim.page_count)}",
+            )
             oob_text = (
                 f" | ⚠ OOB SEGMENTS: {sim.out_of_bounds_count}"
                 if sim.out_of_bounds_count > 0
@@ -116,6 +127,20 @@ class GCodeSimulatorPage(BasePage):
             )
 
         self.run_background(_work, busy_message="Simulating G-code trajectories...", on_success=_done)
+
+    def _on_page_changed(self, page_num: int) -> None:
+        st = self.container.active_state
+        pc = st.page_config
+        pw, ph = pc.effective_dimensions()
+        idx = max(0, page_num - 1)
+        total = max(1, self.page_spin.maximum())
+        self.canvas.set_page_geometry(
+            width_mm=pw,
+            height_mm=ph,
+            orientation=pc.orientation,
+            page_number_text=f"Page {idx + 1} of {total}",
+        )
+        self.canvas.set_page_index(idx)
 
     def _on_pass_changed(self) -> None:
         self.canvas.set_pass_filter(self.pass_combo.currentData())

@@ -5,11 +5,15 @@ from __future__ import annotations
 import logging
 import math
 
-from core.exceptions import GCodeGenerationError
+from core.exceptions import GCodeGenerationError, MachineConfigError
 from core.gcode.models import GCodeGenerationConfig, GeneratedGCode
 from core.gcode.validator import GCodeValidator
 from core.geometry.strokes import DocumentTrajectories, PageTrajectories, Point2D
-from core.geometry.transforms import paper_to_machine_point
+from core.geometry.transforms import (
+    OFFSET_CONVENTION,
+    ZCompensationProfile,
+    paper_to_machine_point,
+)
 from core.printer.machine_profile import MachineProfile
 from core.printer.multipass import build_multipass_plan
 
@@ -22,6 +26,84 @@ class GCodeGenerator:
     def __init__(self, validator: GCodeValidator | None = None) -> None:
         self._validator = validator or GCodeValidator()
 
+    def _resolve_page_z_profiles(
+        self,
+        trajectories: DocumentTrajectories,
+        machine: MachineProfile,
+        cfg: GCodeGenerationConfig,
+    ) -> list[ZCompensationProfile]:
+        ps = machine.paper_surface
+        fallback_book = (
+            ps.notebook_thickness_mm
+            if (ps.is_raised_surface_active() or (ps.is_calibrated and ps.notebook_installed))
+            else machine.paper_thickness_mm
+        )
+        has_doc_thickness = (
+            cfg.book_thickness_mm is not None
+            or bool(cfg.per_page_thickness_mm)
+            or abs(cfg.page_turn_thickness_delta_mm) > 1e-6
+        )
+        profiles: list[ZCompensationProfile] = []
+        for idx in range(len(trajectories.pages)):
+            arg = (
+                cfg.book_thickness_for_page(idx, fallback_mm=fallback_book)
+                if has_doc_thickness
+                else None
+            )
+            try:
+                zp = machine.resolve_z_profile(arg)
+            except MachineConfigError as exc:
+                logger.error("Z compensation validation failed on page %d: %s", idx + 1, exc)
+                raise GCodeGenerationError(f"Page {idx + 1} height compensation error: {exc}") from exc
+            profiles.append(zp)
+        return profiles
+
+    @staticmethod
+    def _build_page_pause_commands(
+        *,
+        completed_page_num: int,
+        next_page_num: int,
+        z_safe_park: float,
+        next_z_safe: float,
+        next_surface_z: float,
+        machine: MachineProfile,
+        travel_f: float,
+        z_f: float,
+        dp: int,
+    ) -> list[str]:
+        ux0, _, _, uy1 = machine.effective_usable_bounds()
+        park_f = min(3000.0, travel_f)
+        lines = [
+            f"G0 Z{z_safe_park:.{dp}f} F{z_f:.0f} ; Lift pen to safe Z after Page {completed_page_num}",
+            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{park_f:.0f} ; Move carriage to safe park position for page turn",
+            "M400 ; Wait for buffered moves to complete before pausing",
+            (
+                f"; PAGE TURN CHECKPOINT: Page {completed_page_num} complete. "
+                f"Turn to Page {next_page_num} (expected surface Z={next_surface_z:.2f} mm), verify alignment, then resume."
+            ),
+            f"M117 Turn to Page {next_page_num} & Resume",
+        ]
+        if machine.pause_command in {"M0", "M25"}:
+            lines.append(
+                f"{machine.pause_command} ; Pause for page turn to Page {next_page_num} (coordinates preserved)"
+            )
+        else:
+            dwell_ms = max(0, int(round(machine.pause_settling_delay_s * 1000.0)))
+            lines.append(
+                f"G4 P{dwell_ms} ; Settling pause ({machine.pause_settling_delay_s:.1f}s) — SEPARATE_FILES mode active"
+            )
+            lines.append(
+                "; NOTE: SEPARATE_FILES mode selected; run standalone per-page files or verify M25/M0 before single-file execution"
+            )
+        lines.extend(
+            [
+                "G21 ; Re-assert millimeter units on resume",
+                "G90 ; Re-assert absolute positioning on resume (no G92 / G28 / M84)",
+                f"G0 Z{max(z_safe_park, next_z_safe):.{dp}f} F{z_f:.0f} ; Maintain safe travel Z before Page {next_page_num}",
+            ]
+        )
+        return lines
+
     def generate(
         self,
         trajectories: DocumentTrajectories,
@@ -32,42 +114,43 @@ class GCodeGenerator:
         if not trajectories.pages:
             raise GCodeGenerationError("Cannot generate G-code from empty document trajectories.")
 
-        ps = machine.paper_surface
-        if ps.is_raised_surface_active():
-            ok, errs = ps.validate_calibration_state(
-                max_z_mm=machine.max_z_mm,
-                min_z_mm=machine.min_allowed_z_mm,
+        if not math.isfinite(machine.pen_offset_x_mm) or not math.isfinite(machine.pen_offset_y_mm) or not math.isfinite(machine.pen_offset_z_mm):
+            raise GCodeGenerationError("Pen XY/Z offset configuration contains non-finite values.")
+        if machine.pen_offset_z_mm >= 0.0:
+            raise GCodeGenerationError(
+                f"Unsafe pen Z offset ({machine.pen_offset_z_mm:+.2f} mm): pen tip must extend below nozzle tip (negative Z offset)."
             )
-            if not ok:
-                raise GCodeGenerationError(
-                    "Blocked unsafe G-code generation for raised notebook/plate setup: " + "; ".join(errs)
-                )
 
-        if ps.is_calibrated or ps.is_raised_surface_active():
-            z_down = ps.to_machine_z(0.0, max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm)
-            z_up = ps.to_machine_z(
-                ps.pen_up_clearance_mm, max_z_mm=machine.max_z_mm, min_z_mm=machine.min_allowed_z_mm
+        ps = machine.paper_surface
+        if ps.coordinate_reference_lost:
+            raise GCodeGenerationError(
+                ps.reference_lost_reason or "Machine coordinate reference lost. Re-verify reference before running."
             )
-            z_safe = max(
-                ps.effective_safe_travel_z(),
-                ps.to_machine_z(
-                    ps.safe_travel_clearance_mm,
-                    max_z_mm=machine.max_z_mm,
-                    min_z_mm=machine.min_allowed_z_mm,
-                ),
-            )
-        else:
-            z_up = machine.effective_z_pen_up()
-            z_down = machine.effective_z_pen_down()
-            z_safe = machine.effective_safe_z()
+
+        z_profiles = self._resolve_page_z_profiles(trajectories, machine, cfg)
+        z0 = z_profiles[0]
+        z_down, z_up, z_safe = z0.pen_down_z_mm, z0.pen_up_z_mm, z0.safe_travel_z_mm
+        max_book_mm = max(zp.book_thickness_mm for zp in z_profiles)
 
         write_f = cfg.writing_speed_mm_min or machine.writing_speed_mm_min
         travel_f = cfg.travel_speed_mm_min or machine.travel_speed_mm_min
         z_f = cfg.z_speed_mm_min or machine.z_speed_mm_min
+        if write_f <= 0 or write_f > machine.max_xy_speed_mm_min:
+            raise GCodeGenerationError(
+                f"Writing speed {write_f} mm/min exceeds machine limit {machine.max_xy_speed_mm_min} mm/min."
+            )
+        if travel_f <= 0 or travel_f > machine.max_xy_speed_mm_min:
+            raise GCodeGenerationError(
+                f"Travel speed {travel_f} mm/min exceeds machine limit {machine.max_xy_speed_mm_min} mm/min."
+            )
+        if z_f <= 0 or z_f > machine.max_z_speed_mm_min:
+            raise GCodeGenerationError(
+                f"Z speed {z_f} mm/min exceeds machine limit {machine.max_z_speed_mm_min} mm/min."
+            )
         dp = cfg.decimal_places
 
-        startup_lines = machine.startup_sequence_for_job(decimal_places=dp)
-        end_lines = machine.end_sequence_for_job(decimal_places=dp)
+        startup_lines = machine.startup_sequence_for_job(decimal_places=dp, book_thickness_mm=max_book_mm)
+        end_lines = machine.end_sequence_for_job(decimal_places=dp, book_thickness_mm=max_book_mm)
 
         mp_plan = (
             build_multipass_plan(trajectories, machine, orientation=cfg.orientation)
@@ -77,19 +160,19 @@ class GCodeGenerator:
 
         per_page_gcode: list[str] = []
         per_pass_gcode: list[str] = []
-        nozzle_clr = ps.nozzle_clearance_over_paper_at_pen_down_mm()
         combined_lines: list[str] = [
             "; HandWrite Studio - Validated Native Pen Plotting G-Code",
             f"; Target Machine: {machine.model_name} ({machine.name})",
-            f"; Calibrated: {'YES' if machine.is_calibrated else 'NO (VERIFY BEFORE PRINTING)'}",
-            f"; Heater State: Nozzle=0C (M104 S0) | Bed=0C (M140 S0)",
-            f"; Surface Mode: {ps.surface_mode} | Notebook Installed: {'YES' if ps.notebook_installed else 'NO'}",
-            f"; Stack Heights (mm): Notebook={ps.notebook_thickness_mm:.2f}, Plate={ps.plate_thickness_mm:.2f}, Spacer={ps.spacer_thickness_mm:.2f}, Measured Surface Z={ps.measured_paper_surface_z_mm:.2f}",
-            f"; Tool Geometry (mm): Pen-to-Nozzle={ps.effective_pen_extension_below_nozzle_mm():.2f}, Nozzle Clearance={nozzle_clr:.2f} (Min Required={ps.min_nozzle_clearance_mm:.1f})",
-            f"; Derived Machine Z (mm): Down={z_down:.3f}, Up={z_up:.3f}, SafeTravel={z_safe:.3f} | CalibratedAt={ps.calibrated_at or 'N/A'}",
-            f"; Profile: {trajectories.profile_name} | Seed: {trajectories.seed} | Pages: {len(trajectories.pages)}",
+            f"; Offset Verified: {'YES' if (machine.is_calibrated or machine.vertical_offset_verified) else 'NO (INITIAL 10MM ESTIMATE - VERIFY ONCE)'}",
+            "; Heater Commands: DISABLED (Nozzle & Bed remain 0C ambient; zero heater commands)",
+            f"; Offset Convention ({OFFSET_CONVENTION}): X={machine.pen_offset_x_mm:+.2f} mm, Y={machine.pen_offset_y_mm:+.2f} mm, Z={machine.pen_offset_z_mm:+.2f} mm",
+            f"; Book Thickness (mm): {z0.book_thickness_mm:.2f} | Page-Turn Delta: {cfg.page_turn_thickness_delta_mm:+.3f} mm/page",
+            f"; Tool Geometry (mm): Pen-below-Nozzle={abs(machine.pen_offset_z_mm):.2f}, Nozzle Clearance={z0.nozzle_clearance_mm:.2f}, Mount Clearance={z0.mount_clearance_mm:.2f}",
+            f"; Derived Carriage Z (mm): Down={z_down:.3f}, Up={z_up:.3f}, SafeTravel={z_safe:.3f} | SurfaceZ={z0.surface_z_mm:.3f}",
+            f"; Profile: {trajectories.profile_name} | Seed: {trajectories.seed} | Pages: {len(trajectories.pages)} | Orientation: {cfg.orientation}",
+            f"; Pause Command: {machine.pause_command} (Firmware Verified: {'YES' if machine.pause_firmware_verified else 'NO'})",
             f"; Multi-Pass Mode: {'ACTIVE' if (mp_plan and mp_plan.requires_multipass) else 'SINGLE-PASS'}",
-            "; Units: Millimeters (G21) | Positioning: Absolute (G90) | Heating/Extrusion: DISABLED",
+            "; Units: Millimeters (G21) | Positioning: Absolute (G90) | XYZ Only | Heating/Extrusion/Probing: DISABLED",
         ]
 
         if cfg.emit_accel_limits:
@@ -106,9 +189,10 @@ class GCodeGenerator:
         pause_count = 0
         warnings: list[str] = list(trajectories.warnings)
 
-        if not machine.is_calibrated:
+        if not machine.is_calibrated and not machine.vertical_offset_verified:
             warnings.append(
-                "Machine profile is uncalibrated. Run Calibration steps and confirm Z heights before printing."
+                f"Using initial pen-to-nozzle vertical offset ({machine.pen_offset_z_mm:+.1f} mm); "
+                "run the one-time verification procedure in Hardware Setup before unattended physical plotting."
             )
 
         ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
@@ -126,25 +210,31 @@ class GCodeGenerator:
                 passes_by_page.setdefault(pp.page_index, []).append(pp)
 
             for idx, page in enumerate(trajectories.pages):
+                zp = z_profiles[idx]
+                p_down, p_up, p_safe = zp.pen_down_z_mm, zp.pen_up_z_mm, zp.safe_travel_z_mm
+                p_start = machine.startup_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
+                p_end = machine.end_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
                 page_passes = passes_by_page.get(idx, [])
                 page_combined_body: list[str] = []
                 for p_idx, pp in enumerate(page_passes):
                     origin_x = (
                         pp.local_origin_x_mm
                         if pp.total_passes_on_page > 1
-                        else machine.origin_x_mm
+                        else (machine.origin_x_mm + machine.paper_start_x_mm)
                     )
                     origin_y = (
                         pp.local_origin_y_mm
                         if pp.total_passes_on_page > 1
-                        else machine.origin_y_mm
+                        else (machine.origin_y_mm + machine.paper_start_y_mm)
                     )
                     pass_body, p_w, p_t, p_l, p_z = self._build_page_commands(
                         page=pp.local_page,
                         machine=machine,
                         cfg=cfg,
-                        z_up=z_up,
-                        z_down=z_down,
+                        z_up=p_up,
+                        z_down=p_down,
+                        z_safe=p_safe,
+                        surface_z_mm=zp.surface_z_mm,
                         write_f=write_f,
                         travel_f=travel_f,
                         z_f=z_f,
@@ -165,13 +255,14 @@ class GCodeGenerator:
 
                     standalone_pass = [
                         f"; HandWrite Studio - Page {idx + 1}, Pass {p_idx + 1}/{pp.total_passes_on_page}",
+                        f"; Book Thickness (mm): {zp.book_thickness_mm:.2f} | SurfaceZ={zp.surface_z_mm:.3f}",
                         f"; Doc Y Region: {pp.doc_y_start_mm:.1f}..{pp.doc_y_end_mm:.1f} mm | Shift Upward: {pp.paper_to_plate_shift_y_mm:.1f} mm",
-                        f"; Machine: {machine.model_name} | Derived Z: Down={z_down:.3f}, Up={z_up:.3f}, Safe={z_safe:.3f}",
-                        *startup_lines,
+                        f"; Machine: {machine.model_name} | Derived Carriage Z (mm): Down={p_down:.3f}, Up={p_up:.3f}, SafeTravel={p_safe:.3f}",
+                        *p_start,
                         pass_header,
                         *pass_body,
                         pass_footer,
-                        *end_lines,
+                        *p_end,
                     ]
                     per_pass_gcode.append("\n".join(standalone_pass) + "\n")
 
@@ -181,12 +272,14 @@ class GCodeGenerator:
 
                     if p_idx < len(page_passes) - 1:
                         pause_count += 1
+                        dwell_ms = max(0, int(round(machine.pause_settling_delay_s * 1000.0)))
                         page_combined_body.extend(
                             [
-                                f"G0 Z{z_safe:.{dp}f} F{z_f:.0f} ; Safe Z lift before notebook repositioning",
+                                f"G0 Z{p_safe:.{dp}f} F{z_f:.0f} ; Safe Z lift before notebook repositioning",
                                 f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{travel_f:.0f} ; Safe park position for repositioning",
                                 "M400 ; Wait for motion queue clear",
                                 "; REPOSITION CHECKPOINT: Y-axis writing region completed. Reposition your notebook.",
+                                f"G4 P{dwell_ms} ; Pause {machine.pause_settling_delay_s:.1f}s at Y-axis boundary before manual repositioning",
                                 "; 1. Move notebook upward  2. Align lower plate & lower notebook edges  3. Secure  4. Verify alignment marks  5. Confirm Resume",
                                 "M117 Reposition notebook & confirm Resume",
                             ]
@@ -197,40 +290,68 @@ class GCodeGenerator:
                             )
                         else:
                             page_combined_body.append(
-                                "; SEPARATE_FILES MODE: Pause firmware unverified — run standalone pass files (no auto-resume delay)"
+                                "; SEPARATE_FILES MODE: Operator runs standalone pass files after repositioning (manual resume required)"
                             )
+                        page_combined_body.extend(
+                            [
+                                "G21 ; Re-assert millimeter units after repositioning",
+                                "G90 ; Re-assert absolute positioning after repositioning",
+                            ]
+                        )
 
                 standalone_page = [
                     f"; HandWrite Studio - Page {idx + 1} of {len(trajectories.pages)}",
-                    f"; Machine: {machine.model_name} | Derived Z: Down={z_down:.3f}, Up={z_up:.3f}, Safe={z_safe:.3f}",
-                    *startup_lines,
+                    f"; Book Thickness (mm): {zp.book_thickness_mm:.2f} | SurfaceZ={zp.surface_z_mm:.3f}",
+                    f"; Machine: {machine.model_name} | Derived Carriage Z (mm): Down={p_down:.3f}, Up={p_up:.3f}, SafeTravel={p_safe:.3f}",
+                    *p_start,
                     *page_combined_body,
-                    *end_lines,
+                    *p_end,
                 ]
                 per_page_gcode.append("\n".join(standalone_page) + "\n")
-                combined_lines.append(f"; --- BEGIN PAGE {idx + 1} ---")
+                combined_lines.append(
+                    f"; --- BEGIN PAGE {idx + 1} (Book={zp.book_thickness_mm:.2f}mm, SurfaceZ={zp.surface_z_mm:.2f}mm) ---"
+                )
                 combined_lines.extend(page_combined_body)
                 combined_lines.append(f"; --- END PAGE {idx + 1} ---")
                 if idx < len(trajectories.pages) - 1 and cfg.include_page_pause:
+                    pause_count += 1
+                    next_zp = z_profiles[idx + 1]
                     combined_lines.extend(
-                        [
-                            f"G0 Z{z_safe:.{dp}f} F{z_f:.0f} ; Safe lift for page swap",
-                            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{travel_f:.0f} ; Present bed",
-                            f"M0 ; Swap paper for page {idx + 2} and resume",
-                        ]
+                        self._build_page_pause_commands(
+                            completed_page_num=idx + 1,
+                            next_page_num=idx + 2,
+                            z_safe_park=p_safe,
+                            next_z_safe=next_zp.safe_travel_z_mm,
+                            next_surface_z=next_zp.surface_z_mm,
+                            machine=machine,
+                            travel_f=travel_f,
+                            z_f=z_f,
+                            dp=dp,
+                        )
                     )
         else:
-            fits, fit_msg = machine.paper_fits_usable_area()
-            if not fits:
-                warnings.append(fit_msg)
-
             for idx, page in enumerate(trajectories.pages):
+                fits, fit_msg = machine.paper_fits_usable_area(
+                    orientation=cfg.orientation,
+                    paper_width_mm=page.width_mm,
+                    paper_height_mm=page.height_mm,
+                )
+                if not fits:
+                    warnings.append(fit_msg)
+
+                zp = z_profiles[idx]
+                p_down, p_up, p_safe = zp.pen_down_z_mm, zp.pen_up_z_mm, zp.safe_travel_z_mm
+                p_start = machine.startup_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
+                p_end = machine.end_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
+
                 page_body, p_write_mm, p_travel_mm, p_lifts, p_z_mm = self._build_page_commands(
                     page=page,
                     machine=machine,
                     cfg=cfg,
-                    z_up=z_up,
-                    z_down=z_down,
+                    z_up=p_up,
+                    z_down=p_down,
+                    z_safe=p_safe,
+                    surface_z_mm=zp.surface_z_mm,
                     write_f=write_f,
                     travel_f=travel_f,
                     z_f=z_f,
@@ -243,33 +364,57 @@ class GCodeGenerator:
 
                 standalone = [
                     f"; HandWrite Studio - Page {idx + 1} of {len(trajectories.pages)}",
-                    f"; Machine: {machine.model_name} | Derived Z: Down={z_down:.3f}, Up={z_up:.3f}, Safe={z_safe:.3f}",
-                    *startup_lines,
+                    f"; Book Thickness (mm): {zp.book_thickness_mm:.2f} | SurfaceZ={zp.surface_z_mm:.3f}",
+                    f"; Machine: {machine.model_name} | Derived Carriage Z (mm): Down={p_down:.3f}, Up={p_up:.3f}, SafeTravel={p_safe:.3f}",
+                    *p_start,
                     *page_body,
-                    *end_lines,
+                    *p_end,
                 ]
                 standalone_txt = "\n".join(standalone) + "\n"
                 per_page_gcode.append(standalone_txt)
                 per_pass_gcode.append(standalone_txt)
 
-                combined_lines.append(f"; --- BEGIN PAGE {idx + 1} ---")
+                combined_lines.append(
+                    f"; --- BEGIN PAGE {idx + 1} (Book={zp.book_thickness_mm:.2f}mm, SurfaceZ={zp.surface_z_mm:.2f}mm) ---"
+                )
                 combined_lines.extend(page_body)
                 combined_lines.append(f"; --- END PAGE {idx + 1} ---")
                 if idx < len(trajectories.pages) - 1 and cfg.include_page_pause:
+                    pause_count += 1
+                    next_zp = z_profiles[idx + 1]
                     combined_lines.extend(
-                        [
-                            f"G0 Z{z_safe:.{dp}f} F{z_f:.0f} ; Safe lift for page swap",
-                            f"G0 X{machine.usable_min_x_mm:.{dp}f} Y{machine.usable_max_y_mm:.{dp}f} F{travel_f:.0f} ; Present bed",
-                            f"M0 ; Swap paper for page {idx + 2} and resume",
-                        ]
+                        self._build_page_pause_commands(
+                            completed_page_num=idx + 1,
+                            next_page_num=idx + 2,
+                            z_safe_park=p_safe,
+                            next_z_safe=next_zp.safe_travel_z_mm,
+                            next_surface_z=next_zp.surface_z_mm,
+                            machine=machine,
+                            travel_f=travel_f,
+                            z_f=z_f,
+                            dp=dp,
+                        )
                     )
+
+        if len(trajectories.pages) > 1 and cfg.include_page_pause and not machine.pause_firmware_verified:
+            if machine.pause_command in {"M0", "M25"}:
+                warnings.append(
+                    f"Multi-page pause command '{machine.pause_command}' has not been physically verified on "
+                    "Anycubic Kobra 2 Neo. Run a short pause/resume verification test or export per-page files."
+                )
+            else:
+                warnings.append(
+                    "Multi-page document in SEPARATE_FILES pause mode: export per-page G-code files so you can "
+                    "turn the page safely between files without relying on unverified M0/M25."
+                )
 
         combined_lines.extend(end_lines)
         combined_text = "\n".join(combined_lines) + "\n"
 
-        report = self._validator.validate(combined_text, machine)
+        min_book_mm = min(zp.book_thickness_mm for zp in z_profiles)
+        report = self._validator.validate(combined_text, machine, book_thickness_mm=min_book_mm)
         for p_idx, p_code in enumerate(per_page_gcode):
-            p_rep = self._validator.validate(p_code, machine)
+            p_rep = self._validator.validate(p_code, machine, book_thickness_mm=z_profiles[p_idx].book_thickness_mm)
             if not p_rep.is_valid:
                 for err in p_rep.errors:
                     report.errors.append(
@@ -277,7 +422,7 @@ class GCodeGenerator:
                     )
                 report.is_valid = False
         for pass_i, pass_code in enumerate(per_pass_gcode):
-            pp_rep = self._validator.validate(pass_code, machine)
+            pp_rep = self._validator.validate(pass_code, machine, book_thickness_mm=min_book_mm)
             if not pp_rep.is_valid:
                 for err in pp_rep.errors:
                     report.errors.append(
@@ -290,11 +435,34 @@ class GCodeGenerator:
         z_s = total_z_travel_mm / (z_f / 60.0)
         est_duration_s = round((xy_write_s + xy_travel_s + z_s) * 1.15, 1)
 
+        logger.info(
+            "Generated G-code: pages=%d, passes=%d, pauses=%d, pause_cmd=%s, book_mm=%.2f, valid=%s, write_mm=%.1f",
+            len(trajectories.pages),
+            max(len(per_pass_gcode), len(trajectories.pages)),
+            pause_count,
+            machine.pause_command,
+            z0.book_thickness_mm,
+            report.is_valid,
+            total_writing_mm,
+        )
+
         return GeneratedGCode(
             combined_gcode=combined_text,
             per_page_gcode=per_page_gcode,
             per_pass_gcode=per_pass_gcode,
             multipass_plan=mp_plan.model_dump(mode="json") if mp_plan is not None else {},
+            z_profiles_by_page=[
+                {
+                    "book_thickness_mm": zp.book_thickness_mm,
+                    "surface_z_mm": zp.surface_z_mm,
+                    "pen_down_z_mm": zp.pen_down_z_mm,
+                    "pen_up_z_mm": zp.pen_up_z_mm,
+                    "safe_travel_z_mm": zp.safe_travel_z_mm,
+                    "nozzle_clearance_mm": zp.nozzle_clearance_mm,
+                }
+                for zp in z_profiles
+            ],
+            pause_command_used=machine.pause_command,
             validation_report=report,
             page_count=len(trajectories.pages),
             pass_count=max(len(per_pass_gcode), len(trajectories.pages)),
@@ -314,6 +482,8 @@ class GCodeGenerator:
         cfg: GCodeGenerationConfig,
         z_up: float,
         z_down: float,
+        z_safe: float,
+        surface_z_mm: float,
         write_f: float,
         travel_f: float,
         z_f: float,
@@ -321,16 +491,18 @@ class GCodeGenerator:
         origin_x_mm: float | None = None,
         origin_y_mm: float | None = None,
     ) -> tuple[list[str], float, float, int, float]:
-        ox_eff = machine.origin_x_mm if origin_x_mm is None else origin_x_mm
-        oy_eff = machine.origin_y_mm if origin_y_mm is None else origin_y_mm
+        ox_eff = (machine.origin_x_mm + machine.paper_start_x_mm) if origin_x_mm is None else origin_x_mm
+        oy_eff = (machine.origin_y_mm + machine.paper_start_y_mm) if origin_y_mm is None else origin_y_mm
         cmds: list[str] = [
-            f"G0 Z{z_up:.{dp}f} F{z_f:.0f} ; Ensure pen is lifted before page start",
+            f"G0 Z{z_safe:.{dp}f} F{z_f:.0f} ; Ensure safe travel Z before first page move",
         ]
         writing_len = 0.0
         travel_len = 0.0
         pen_lifts = 0
         z_travel = 0.0
         last_xy = Point2D(x=ox_eff, y=oy_eff)
+        ps = machine.paper_surface
+        first_stroke = True
 
         for stroke in page.strokes:
             if len(stroke.points) < 2:
@@ -352,7 +524,6 @@ class GCodeGenerator:
             ]
 
             # Enforce collision envelope for travel & pen-down points before emitting commands
-            ps = machine.paper_surface
             for idx_pt, m_pt in enumerate(mapped_pts):
                 z_chk = z_up if idx_pt == 0 else z_down
                 env_ok, env_msg = ps.check_tool_collision_envelope(
@@ -361,6 +532,7 @@ class GCodeGenerator:
                     z_chk,
                     pen_offset_x_mm=machine.pen_offset_x_mm,
                     pen_offset_y_mm=machine.pen_offset_y_mm,
+                    pen_offset_z_mm=machine.pen_offset_z_mm,
                     bed_width_mm=machine.bed_width_mm,
                     bed_depth_mm=machine.bed_depth_mm,
                 )
@@ -373,10 +545,19 @@ class GCodeGenerator:
                     ):
                         raise GCodeGenerationError(f"Tool collision envelope violation: {env_msg}")
 
+                if z_chk - surface_z_mm < 0.5:
+                    raise GCodeGenerationError(
+                        f"Unsafe nozzle Z ({z_chk:.2f} mm) relative to book surface ({surface_z_mm:.2f} mm)."
+                    )
+
             start_pt = mapped_pts[0]
-            # Rapid travel while pen is UP
+            # Rapid travel while pen is UP (first stroke approaches at z_safe, then lowers to z_up)
             travel_len += last_xy.distance_to(start_pt)
             cmds.append(f"G0 X{start_pt.x:.{dp}f} Y{start_pt.y:.{dp}f} F{travel_f:.0f}")
+            if first_stroke:
+                cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
+                z_travel += abs(z_safe - z_up)
+                first_stroke = False
 
             # Lower pen to paper
             cmds.append(f"G1 Z{z_down:.{dp}f} F{z_f:.0f}")

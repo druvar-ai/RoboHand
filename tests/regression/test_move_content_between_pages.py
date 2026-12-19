@@ -44,6 +44,7 @@ def _calibrated_notebook_machine() -> MachineProfile:
         bed_depth_mm=220.0,
         origin_x_mm=5.0,
         origin_y_mm=10.0,
+        pen_offset_x_mm=0.0,
         is_calibrated=True,
         paper_surface=PenNozzleCalibration(
             surface_mode="raised_notebook",
@@ -280,7 +281,7 @@ def test_expt1_tests_a_to_e_transfers_undo_redo_persistence_and_gcode(
     # --- G-code Regeneration & Nozzle / Notebook Safety Verification ---
     gcode_prog = gen.generate(reopened.trajectories, st.active_machine, GCodeGenerationConfig())
     assert gcode_prog.validation_report.is_valid, gcode_prog.validation_report.errors
-    assert "M104 S0" in gcode_prog.combined_gcode and "M140 S0" in gcode_prog.combined_gcode
+    assert "M104" not in gcode_prog.combined_gcode and "M140" not in gcode_prog.combined_gcode
     assert "G28 X Y Z" not in gcode_prog.combined_gcode
 
 

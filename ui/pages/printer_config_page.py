@@ -65,9 +65,13 @@ class PrinterConfigPage(BasePage):
         self.paper_surface_widget.calibration_changed.connect(self.on_activated)
         left_col.addWidget(self.paper_surface_widget)
 
-        bed_box = QGroupBox("Printer Bed & Travel Bounds")
+        bed_box = QGroupBox("Printer Model, Travel Limits & Side-Mounted Pen Offsets")
         f1 = self._form_layout(bed_box)
         self.name_edit = QLineEdit()
+        self.model_edit = QLineEdit()
+        self.model_edit.setToolTip("Target printer hardware model (Anycubic Kobra 2 Neo).")
+        self.orient_edit = QLineEdit()
+        self.orient_edit.setToolTip("Physical location of external pen clamp relative to nozzle tip.")
         self.bed_w = self._spin(20, 1000, 220, " mm")
         self.bed_d = self._spin(20, 1000, 220, " mm")
         self.max_z = self._spin(10, 1000, 250, " mm")
@@ -77,6 +81,8 @@ class PrinterConfigPage(BasePage):
         self.umax_y = self._spin(10, 1000, 210, " mm")
 
         f1.addRow("Profile Name:", self.name_edit)
+        f1.addRow("Printer Model:", self.model_edit)
+        f1.addRow("Pen Mounting Orientation:", self.orient_edit)
         f1.addRow("Bed Width (X):", self.bed_w)
         f1.addRow("Bed Depth (Y):", self.bed_d)
         f1.addRow("Max Z Height:", self.max_z)
@@ -96,10 +102,25 @@ class PrinterConfigPage(BasePage):
         self.plate_origin_y = self._spin(-100, 500, 0.0, " mm")
         self.paper_start_x = self._spin(-100, 500, 0.0, " mm")
         self.paper_start_y = self._spin(-100, 500, 0.0, " mm")
-        self.origin_x = self._spin(0, 900, 20.0, " mm")
+        self.origin_x = self._spin(0, 900, 75.0, " mm")
         self.origin_y = self._spin(0, 900, 10.0, " mm")
-        self.pen_off_x = self._spin(-150, 150, 0.0, " mm")
+        self.pen_off_x = self._spin(-150, 150, 65.0, " mm")
+        self.pen_off_x.setToolTip(
+            "Pen-tip X offset relative to nozzle tip (+65.0 mm nominal = 65 mm right of nozzle). "
+            "Nozzle X = Pen_Target_X - Offset_X."
+        )
         self.pen_off_y = self._spin(-150, 150, 0.0, " mm")
+        self.pen_off_y.setToolTip(
+            "Pen-tip Y offset relative to nozzle tip (0.0 mm nominal). "
+            "Nozzle Y = Pen_Target_Y - Offset_Y."
+        )
+        self.pen_off_z = self._spin(-60, 60, -10.0, " mm")
+        self.pen_off_z.setToolTip(
+            "Pen-tip Z offset relative to nozzle tip (-10.0 mm nominal = pen tip extends 10 mm BELOW nozzle). "
+            "Nozzle Z = Pen_Target_Z - Offset_Z."
+        )
+        self.paper_surface_ref = self._spin(-5, 150, 0.0, " mm", decimals=2, step=0.5)
+        self.paper_surface_ref.setToolTip("Manual paper surface baseline Z reference before notebook thickness.")
         self.safety_margin = self._spin(0, 50, 0.0, " mm")
 
         self.paper_preset = QComboBox()
@@ -126,18 +147,20 @@ class PrinterConfigPage(BasePage):
         f_plate.addRow("Plate Origin Y:", self.plate_origin_y)
         f_plate.addRow("Paper Start X on Plate:", self.paper_start_x)
         f_plate.addRow("Paper Start Y on Plate:", self.paper_start_y)
-        f_plate.addRow("X Offset (Bed Origin X):", self.origin_x)
-        f_plate.addRow("Y Offset (Bed Origin Y):", self.origin_y)
-        f_plate.addRow("Pen Mount Offset X:", self.pen_off_x)
-        f_plate.addRow("Pen Mount Offset Y:", self.pen_off_y)
+        f_plate.addRow("Paper Origin X (Bed):", self.origin_x)
+        f_plate.addRow("Paper Origin Y (Bed):", self.origin_y)
+        f_plate.addRow("Nozzle-to-Pen Offset X:", self.pen_off_x)
+        f_plate.addRow("Nozzle-to-Pen Offset Y:", self.pen_off_y)
+        f_plate.addRow("Nozzle-to-Pen Offset Z:", self.pen_off_z)
+        f_plate.addRow("Paper Surface Reference Z:", self.paper_surface_ref)
         f_plate.addRow("Safety Margin:", self.safety_margin)
         f_plate.addRow("Reference Sheet Preset:", self.paper_preset)
         f_plate.addRow("Paper Width:", self.paper_w)
         f_plate.addRow("Paper Height:", self.paper_h)
-        f_plate.addRow("Paper Thickness:", self.paper_thick)
+        f_plate.addRow("Paper Sheet Thickness:", self.paper_thick)
         left_col.addWidget(plate_box)
 
-        pn_box = QGroupBox("Pen and Nozzle Geometry")
+        pn_box = QGroupBox("Pen/Nozzle Clearance & Nominal vs Calibrated Comparison")
         f_pn = self._form_layout(pn_box)
         self.nozzle_pen_sep = self._spin(0.0, 60.0, 10.0, " mm")
         self.min_nozzle_clr = self._spin(0.0, 50.0, 10.0, " mm")
@@ -147,7 +170,8 @@ class PrinterConfigPage(BasePage):
         self.pen_env_rad = self._spin(2.0, 60.0, 14.0, " mm")
         self.pn_contact_lbl = QLabel("-")
         self.pn_up_lbl = QLabel("-")
-        # Target vertical separation/clearance calibrated via Wizard; keep edit fields locked unless calibrated or launched cleanly
+        self.delta_summary_lbl = QLabel("-")
+        self.delta_summary_lbl.setWordWrap(True)
         f_pn.addRow("Nozzle-to-Pen Vertical Sep:", self.nozzle_pen_sep)
         f_pn.addRow("Required Nozzle Clearance:", self.min_nozzle_clr)
         f_pn.addRow("Pen Mount Z Offset:", self.pen_mount_z_off)
@@ -156,6 +180,7 @@ class PrinterConfigPage(BasePage):
         f_pn.addRow("Pen Mount Envelope R:", self.pen_env_rad)
         f_pn.addRow("Calibrated Pen Contact Z:", self.pn_contact_lbl)
         f_pn.addRow("Calibrated Pen-Up Z:", self.pn_up_lbl)
+        f_pn.addRow("Nominal vs Calibrated Delta:", self.delta_summary_lbl)
         left_col.addWidget(pn_box)
 
         grid.addLayout(left_col, 1)
@@ -192,17 +217,25 @@ class PrinterConfigPage(BasePage):
         f_mp.addRow("Repositioning Y Offset:", self.repo_offset_y)
         right_col.addWidget(mp_box)
 
-        pen_box = QGroupBox("Z Control & Speeds")
+        pen_box = QGroupBox("Z Control, Pen Lift, Pressure Offset & Speeds")
         f2 = self._form_layout(pen_box)
         self.safe_z = self._spin(2, 200, 15.0, " mm")
         self.z_up = self._spin(0.5, 100, 6.0, " mm")
         self.z_down = self._spin(0.0, 100, 1.5, " mm")
         self.z_adj = self._spin(-10, 10, 0.0, " mm", decimals=2, step=0.05)
+        self.pen_lift_height = self._spin(1.5, 50.0, 5.0, " mm")
+        self.safe_travel_lift = self._spin(2.0, 80.0, 12.0, " mm")
+        self.writing_pressure_offset = self._spin(-3.0, 3.0, 0.0, " mm", decimals=2, step=0.05)
+        self.cb_vertical_offset_verified = QCheckBox("One-time 10 mm pen-to-nozzle Z offset physically verified")
         self.write_speed = self._spin(60, 12000, 1500, " mm/min", decimals=0, step=100)
         self.travel_speed = self._spin(60, 18000, 3600, " mm/min", decimals=0, step=100)
         self.z_speed = self._spin(30, 3000, 600, " mm/min", decimals=0, step=50)
         self.max_accel_xy = self._spin(50, 10000, 1500, " mm/s²", decimals=0, step=100)
 
+        f2.addRow("Pen Lift Height (Travel):", self.pen_lift_height)
+        f2.addRow("Safe Travel Z Lift:", self.safe_travel_lift)
+        f2.addRow("Writing Height/Pressure Offset:", self.writing_pressure_offset)
+        f2.addRow(self.cb_vertical_offset_verified)
         f2.addRow("Safe Z Height:", self.safe_z)
         f2.addRow("Z Pen-Up Position:", self.z_up)
         f2.addRow("Z Pen-Down Position:", self.z_down)
@@ -213,7 +246,7 @@ class PrinterConfigPage(BasePage):
         f2.addRow("Max XY Accel:", self.max_accel_xy)
         right_col.addWidget(pen_box)
 
-        seq_box = QGroupBox("Safe Start / End G-Code (No Heating, No Extrusion)")
+        seq_box = QGroupBox("Safe Start / End G-Code (XYZ Only — No Heating, No Extrusion, No G29)")
         seq_lay = QVBoxLayout(seq_box)
         seq_lay.addWidget(QLabel("Start G-Code:"))
         self.start_gcode = QPlainTextEdit()
@@ -279,6 +312,8 @@ class PrinterConfigPage(BasePage):
         self._syncing = True
         try:
             self.name_edit.setText(m.name)
+            self.model_edit.setText(m.model_name)
+            self.orient_edit.setText(m.pen_mounting_orientation)
             self.bed_w.setValue(m.bed_width_mm)
             self.bed_d.setValue(m.bed_depth_mm)
             self.max_z.setValue(m.max_z_mm)
@@ -307,6 +342,8 @@ class PrinterConfigPage(BasePage):
             self.origin_y.setValue(m.origin_y_mm)
             self.pen_off_x.setValue(m.pen_offset_x_mm)
             self.pen_off_y.setValue(m.pen_offset_y_mm)
+            self.pen_off_z.setValue(m.pen_offset_z_mm)
+            self.paper_surface_ref.setValue(m.paper_surface_reference_mm)
             self.safety_margin.setValue(m.safety_margin_mm)
 
             self.paper_w.setValue(m.paper_width_mm)
@@ -325,6 +362,10 @@ class PrinterConfigPage(BasePage):
             self.z_up.setValue(m.z_pen_up_mm)
             self.z_down.setValue(m.z_pen_down_mm)
             self.z_adj.setValue(m.z_offset_adjustment_mm)
+            self.pen_lift_height.setValue(m.pen_lift_height_mm)
+            self.safe_travel_lift.setValue(m.safe_travel_lift_mm)
+            self.writing_pressure_offset.setValue(m.writing_pressure_offset_mm)
+            self.cb_vertical_offset_verified.setChecked(m.vertical_offset_verified)
 
             ps = m.paper_surface
             self.nozzle_pen_sep.setValue(ps.nozzle_to_pen_z_offset_mm)
@@ -333,8 +374,15 @@ class PrinterConfigPage(BasePage):
             self.pen_tip_off.setValue(ps.pen_tip_offset_mm)
             self.nozzle_env_rad.setValue(ps.nozzle_envelope_radius_mm)
             self.pen_env_rad.setValue(ps.pen_mount_envelope_radius_mm)
-            self.pn_contact_lbl.setText(f"{m.effective_z_pen_down():.3f} mm (Adjust via Pen & Nozzle Calibration)")
-            self.pn_up_lbl.setText(f"{m.effective_z_pen_up():.3f} mm")
+            self.pn_contact_lbl.setText(f"{m.effective_z_pen_down():.3f} mm (Manual Calibration)")
+            self.pn_up_lbl.setText(f"{m.effective_z_pen_up():.3f} mm (Safe Z: {m.effective_safe_z():.3f} mm)")
+            deltas = m.nominal_vs_calibrated_deltas()
+            self.delta_summary_lbl.setText(
+                f"X: Nom {deltas['offset_x_mm'][0]:+.1f} | Cur {deltas['offset_x_mm'][1]:+.1f} (Δ {deltas['offset_x_mm'][2]:+.1f})  |  "
+                f"Y: Nom {deltas['offset_y_mm'][0]:+.1f} | Cur {deltas['offset_y_mm'][1]:+.1f} (Δ {deltas['offset_y_mm'][2]:+.1f})  |  "
+                f"Z: Nom {deltas['offset_z_mm'][0]:+.1f} | Cur {deltas['offset_z_mm'][1]:+.1f} (Δ {deltas['offset_z_mm'][2]:+.1f})  |  "
+                f"Notebook Thick Δ {deltas['notebook_thickness_mm'][2]:+.1f} mm"
+            )
             self.write_speed.setValue(m.writing_speed_mm_min)
             self.travel_speed.setValue(m.travel_speed_mm_min)
             self.z_speed.setValue(m.z_speed_mm_min)
@@ -386,7 +434,8 @@ class PrinterConfigPage(BasePage):
         )
         return MachineProfile(
             name=self.name_edit.text().strip() or "Anycubic Kobra 2 Neo",
-            model_name=cur.model_name if cur else "Anycubic Kobra 2 Neo",
+            model_name=self.model_edit.text().strip() or (cur.model_name if cur else "Anycubic Kobra 2 Neo"),
+            pen_mounting_orientation=self.orient_edit.text().strip() or "Right of Nozzle (+X Side Clamp)",
             is_calibrated=(cur.is_calibrated if (cur and preserve_cal) else False),
             bed_width_mm=self.bed_w.value(),
             bed_depth_mm=self.bed_d.value(),
@@ -411,6 +460,12 @@ class PrinterConfigPage(BasePage):
             paper_thickness_mm=self.paper_thick.value(),
             pen_offset_x_mm=self.pen_off_x.value(),
             pen_offset_y_mm=self.pen_off_y.value(),
+            pen_offset_z_mm=self.pen_off_z.value(),
+            pen_lift_height_mm=self.pen_lift_height.value(),
+            safe_travel_lift_mm=self.safe_travel_lift.value(),
+            writing_pressure_offset_mm=self.writing_pressure_offset.value(),
+            vertical_offset_verified=self.cb_vertical_offset_verified.isChecked(),
+            paper_surface_reference_mm=self.paper_surface_ref.value(),
             pause_firmware_verified=self.cb_pause_verified.isChecked(),
             pause_command=self.pause_cmd_combo.currentText(),  # type: ignore[arg-type]
             pause_settling_delay_s=self.pause_delay.value(),
@@ -434,8 +489,12 @@ class PrinterConfigPage(BasePage):
     def _update_fit_banner(self, m: MachineProfile) -> None:
         _, msg = m.paper_fits_usable_area()
         _, pass_cnt, mp_msg = m.requires_multipass(m.paper_width_mm, m.paper_height_mm)
-        cal_text = "CALIBRATED" if m.is_calibrated else "UNCALIBRATED TEMPLATE (Run Calibration to verify)"
-        self.fit_banner.setText(f"Status: {cal_text} | {msg} | Passes: {pass_cnt} ({mp_msg})")
+        cal_text = (
+            f"ONE-TIME SETUP VERIFIED ({m.paper_surface.calibration_method})"
+            if (m.vertical_offset_verified or (m.is_calibrated and m.paper_surface.is_calibrated))
+            else "ONE-TIME VERIFICATION PENDING (Initial -10.0 mm estimate active; verify once before physical print)"
+        )
+        self.fit_banner.setText(f"Status: {cal_text} | Pause: {m.pause_command} | {msg} | Passes: {pass_cnt} ({mp_msg})")
 
     def _save_profile(self) -> None:
         try:

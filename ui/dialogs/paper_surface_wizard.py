@@ -628,6 +628,8 @@ class PaperSurfaceZCalibrationWizard(QDialog):
                     "is_calibrated": True,
                     "pen_offset_x_mm": self.pen_off_x_spin.value(),
                     "pen_offset_y_mm": self.pen_off_y_spin.value(),
+                    "pen_offset_z_mm": -abs(self.nozzle_pen_sep_spin.value()),
+                    "paper_surface_reference_mm": self.bare_bed_z_spin.value(),
                     "paper_surface": saved_cal,
                     "z_pen_down_mm": eff_down,
                     "z_pen_up_mm": eff_up,

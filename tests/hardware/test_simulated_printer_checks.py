@@ -36,10 +36,11 @@ def test_simulated_calibration_operations_produce_safe_gcode(default_machine: Ma
         assert report.is_valid, f"{op.operation_name} failed validation: {report.errors}"
         assert "M500" not in op.gcode_text
         assert "M851" not in op.gcode_text
-        assert "M104 S0" in op.gcode_text
-        assert "M140 S0" in op.gcode_text
+        assert "M104" not in op.gcode_text
+        assert "M140" not in op.gcode_text
         assert "M109" not in op.gcode_text
         assert "M190" not in op.gcode_text
+        assert "G29" not in op.gcode_text
         sim_res = sim.simulate(op.gcode_text, default_machine)
         assert sim_res.out_of_bounds_count == 0
 

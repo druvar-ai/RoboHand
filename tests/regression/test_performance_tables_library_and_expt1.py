@@ -235,7 +235,7 @@ def test_structured_pdf_and_raster_table_extraction_handwriting_editor_and_gcode
     safe_m = _calibrated_notebook_machine()
     gen = container.gcode_generator.generate(st.trajectories, safe_m, GCodeGenerationConfig())
     assert gen.validation_report.is_valid
-    assert "M104 S0" in gen.combined_gcode and "M140 S0" in gen.combined_gcode
+    assert "M104" not in gen.combined_gcode and "M140" not in gen.combined_gcode
     assert gen.total_writing_length_mm > 300.0
 
     # Also test morphological raster/image grid extraction fallback
@@ -402,7 +402,7 @@ def test_expt1_real_diagram_labels_placeholder_rejection_and_final_review_ui(
     # Complete validated multi-pass G-code generation & simulation with safe 14mm notebook + 10mm nozzle clearance
     gen = container.gcode_generator.generate(st.trajectories, st.active_machine, GCodeGenerationConfig(enable_multipass=True))
     assert gen.validation_report.is_valid, f"Validation failed: {gen.validation_report.errors}"
-    assert "M104 S0" in gen.combined_gcode and "M140 S0" in gen.combined_gcode
+    assert "M104" not in gen.combined_gcode and "M140" not in gen.combined_gcode
     sim = GCodeSimulator().simulate(gen.combined_gcode, st.active_machine)
     assert sim.out_of_bounds_count == 0
     assert sim.writing_length_mm > 600.0

@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from core.exceptions import MachineConfigError
+from core.geometry.transforms import (
+    DEFAULT_REQUIRED_NOZZLE_CLEARANCE_MM,
+    NOMINAL_PEN_OFFSET_Z_MM,
+    nozzle_to_pen_tip_xy,
+)
 
 if TYPE_CHECKING:
     from core.gcode.models import ValidationReport
@@ -68,7 +73,9 @@ class PenNozzleCalibration(BaseModel):
     target_nozzle_temp_c: int = Field(default=0, ge=0, le=0)
     target_bed_temp_c: int = Field(default=0, ge=0, le=0)
 
-    # Bare-bed reference state (Steps 1 & 2)
+    # Reference & calibration method ("manual" is primary; "bare_bed_assisted" is optional legacy path)
+    calibration_method: Literal["manual", "bare_bed_assisted"] = "manual"
+    paper_surface_reference_mm: float = Field(default=0.0, ge=-5.0, le=150.0)
     bare_bed_z_reference_mm: float = Field(default=0.0, ge=-5.0, le=50.0)
     bare_bed_reference_valid: bool = False
     coordinate_reference_lost: bool = False
@@ -154,23 +161,40 @@ class PenNozzleCalibration(BaseModel):
             return True
         return False
 
+    def book_thickness_delta_mm(self) -> float:
+        """Height offset (mm) between current book/stack thickness and the stack measured during one-time calibration."""
+        if not self.is_calibrated:
+            return 0.0
+        # When flat-sheet calibrated with calibrated_stack_total_mm == 0, compare against measured_paper_surface_z_mm
+        if self.calibrated_stack_total_mm <= 0.0 and not self.notebook_installed and self.surface_mode == "flat_sheet":
+            return 0.0
+        return round(self.estimated_stack_height_mm() - self.calibrated_stack_total_mm, 3)
+
+    def effective_surface_z_mm(self) -> float:
+        """Current writing surface height relative to bare-bed reference, adjusted for current book thickness."""
+        if self.is_calibrated:
+            return round(max(0.0, self.measured_paper_surface_z_mm + self.book_thickness_delta_mm()), 3)
+        return round(self.estimated_stack_height_mm(), 3)
+
     def effective_pen_extension_below_nozzle_mm(self) -> float:
         """Vertical distance the pen tip protrudes below the nozzle tip."""
         return round(max(0.0, self.nozzle_to_pen_z_offset_mm + self.pen_tip_offset_mm + self.pen_mount_z_offset_mm), 3)
 
     def effective_pen_down_z(self) -> float:
-        """Calibrated carriage machine Z coordinate for pen-down writing contact."""
-        return round(self.pen_contact_z_mm + self.pen_down_contact_offset_mm, 3)
+        """Calibrated carriage machine Z coordinate for pen-down writing contact (dynamically adjusted for book thickness)."""
+        return round(self.pen_contact_z_mm + self.pen_down_contact_offset_mm + self.book_thickness_delta_mm(), 3)
 
     def effective_pen_up_z(self) -> float:
         """Calibrated carriage machine Z coordinate for pen-up travel clearing paper surface."""
+        delta = self.book_thickness_delta_mm()
         derived = round(self.effective_pen_down_z() + self.pen_up_clearance_mm, 3)
-        return round(max(self.pen_up_z_mm, derived), 3)
+        return round(max(self.pen_up_z_mm + delta, derived), 3)
 
     def effective_safe_travel_z(self) -> float:
         """Calibrated carriage machine Z coordinate for high safe travel clearing notebook and clips."""
+        delta = self.book_thickness_delta_mm()
         derived = round(self.effective_pen_down_z() + self.safe_travel_clearance_mm, 3)
-        return round(max(self.safe_travel_z_mm, self.effective_pen_up_z(), derived), 3)
+        return round(max(self.safe_travel_z_mm + delta, self.effective_pen_up_z(), derived), 3)
 
     def nozzle_z_at_carriage(self, carriage_z_mm: float) -> float:
         """Return physical nozzle tip Z above bare bed for a given carriage Z command."""
@@ -185,7 +209,7 @@ class PenNozzleCalibration(BaseModel):
         if not self.is_calibrated:
             return round(self.effective_pen_extension_below_nozzle_mm() + self.pen_down_contact_offset_mm, 3)
         nozzle_height = self.nozzle_z_at_carriage(self.effective_pen_down_z())
-        return round(nozzle_height - self.measured_paper_surface_z_mm, 3)
+        return round(nozzle_height - self.effective_surface_z_mm(), 3)
 
     def mount_clearance_over_paper_at_pen_down_mm(self) -> float:
         """Vertical clearance (mm) between lowest pen-mount body and paper surface during writing."""
@@ -194,11 +218,12 @@ class PenNozzleCalibration(BaseModel):
     def min_safe_contact_z(self) -> float:
         """Lowest permitted carriage Z before crashing pen mount/nozzle or forcing rigid pen into paper."""
         allowance = 0.25 if self.pen_mount_type == "rigid" else self.max_pen_compression_mm
-        nozzle_floor = self.bare_bed_z_reference_mm + self.measured_paper_surface_z_mm + (
+        surf_z = self.effective_surface_z_mm()
+        nozzle_floor = self.bare_bed_z_reference_mm + surf_z + (
             self.min_nozzle_clearance_mm if (self.is_calibrated and self.enforce_nozzle_clearance) else 0.0
         )
         if self.is_calibrated:
-            pen_floor = self.pen_contact_z_mm - allowance
+            pen_floor = self.pen_contact_z_mm + self.book_thickness_delta_mm() - allowance
             return round(max(self.bare_bed_z_reference_mm, pen_floor, nozzle_floor - 0.05), 3)
         est_surface = self.bare_bed_z_reference_mm + self.estimated_stack_height_mm()
         return round(max(self.bare_bed_z_reference_mm, est_surface + self.effective_pen_extension_below_nozzle_mm() - allowance), 3)
@@ -206,7 +231,7 @@ class PenNozzleCalibration(BaseModel):
     def min_required_pen_up_z(self) -> float:
         """Lowest acceptable carriage Z for pen-up travel moves."""
         if self.is_calibrated:
-            return round(self.pen_contact_z_mm + min(2.0, self.pen_up_clearance_mm * 0.5), 3)
+            return round(self.pen_contact_z_mm + self.book_thickness_delta_mm() + min(2.0, self.pen_up_clearance_mm * 0.5), 3)
         est_surface = self.bare_bed_z_reference_mm + self.estimated_stack_height_mm() + self.effective_pen_extension_below_nozzle_mm()
         return round(est_surface + 2.0, 3)
 
@@ -224,25 +249,43 @@ class PenNozzleCalibration(BaseModel):
         *,
         pen_offset_x_mm: float = 0.0,
         pen_offset_y_mm: float = 0.0,
+        pen_offset_z_mm: float | None = None,
         bed_width_mm: float = 220.0,
         bed_depth_mm: float = 220.0,
     ) -> tuple[bool, str]:
-        """Verify carriage/nozzle/pen XY+Z collision envelope against bed limits and raised obstacles."""
+        """Verify nozzle-carriage and pen-tip XY+Z collision envelope against bed limits and raised obstacles."""
         if not (0.0 <= carriage_x_mm <= bed_width_mm and 0.0 <= carriage_y_mm <= bed_depth_mm):
             return (
                 False,
                 f"Carriage/Nozzle XY ({carriage_x_mm:.2f}, {carriage_y_mm:.2f}) leaves printer bed "
                 f"[0..{bed_width_mm:.0f}, 0..{bed_depth_mm:.0f}].",
             )
-        pen_x_mm = carriage_x_mm - pen_offset_x_mm
-        pen_y_mm = carriage_y_mm - pen_offset_y_mm
+        # Signed convention: pen_tip = nozzle_carriage + offset
+        pen_xy = nozzle_to_pen_tip_xy(
+            carriage_x_mm,
+            carriage_y_mm,
+            offset_x_mm=pen_offset_x_mm,
+            offset_y_mm=pen_offset_y_mm,
+        )
+        pen_x_mm = pen_xy.x
+        pen_y_mm = pen_xy.y
         nozzle_x = carriage_x_mm
         nozzle_y = carriage_y_mm
 
         nozzle_z = self.nozzle_z_at_carriage(carriage_z_mm)
-        pen_z = self.pen_tip_z_at_carriage(carriage_z_mm)
+        if pen_offset_z_mm is not None:
+            pen_z = round(nozzle_z + float(pen_offset_z_mm), 3)
+        else:
+            pen_z = self.pen_tip_z_at_carriage(carriage_z_mm)
+
+        if pen_offset_z_mm is not None and pen_offset_z_mm > 0.0:
+            return (
+                False,
+                f"Unsafe Z offset ({pen_offset_z_mm:+.2f} mm): nozzle would extend BELOW pen tip and collide with notebook.",
+            )
+
         if self.is_calibrated and self.is_raised_surface_active() and self.enforce_nozzle_clearance:
-            clr = nozzle_z - self.measured_paper_surface_z_mm
+            clr = nozzle_z - self.effective_surface_z_mm()
             if clr < self.min_nozzle_clearance_mm - 0.05:
                 return (
                     False,
@@ -311,6 +354,113 @@ class PenNozzleCalibration(BaseModel):
         self.reference_lost_reason = reason
         self.is_calibrated = False
         self.calibration_confirmed = False
+
+    def save_manual_calibration(
+        self,
+        *,
+        paper_surface_reference_mm: float,
+        notebook_thickness_mm: float,
+        pen_offset_z_mm: float = NOMINAL_PEN_OFFSET_Z_MM,
+        pen_contact_z_mm: float,
+        pen_up_z_mm: float,
+        safe_travel_z_mm: float,
+        plate_thickness_mm: float = 0.0,
+        spacer_thickness_mm: float = 0.0,
+        additional_mounting_height_mm: float = 0.0,
+        notebook_installed: bool = True,
+        min_nozzle_clearance_mm: float = DEFAULT_REQUIRED_NOZZLE_CLEARANCE_MM,
+        enforce_nozzle_clearance: bool = True,
+        pen_mount_type: Literal["spring_loaded", "rigid"] = "spring_loaded",
+        notebook_preset_name: str = "Custom",
+        notes: str = "",
+    ) -> "PenNozzleCalibration":
+        """Validate and save user-verified manual calibration without requiring inductive auto-probing."""
+        for label, val in (
+            ("paper_surface_reference_mm", paper_surface_reference_mm),
+            ("notebook_thickness_mm", notebook_thickness_mm),
+            ("pen_offset_z_mm", pen_offset_z_mm),
+            ("pen_contact_z_mm", pen_contact_z_mm),
+            ("pen_up_z_mm", pen_up_z_mm),
+            ("safe_travel_z_mm", safe_travel_z_mm),
+        ):
+            if not math.isfinite(val):
+                raise MachineConfigError(f"Non-finite calibration value for '{label}'.")
+
+        if pen_offset_z_mm >= 0.0:
+            raise MachineConfigError(
+                f"Unsafe Pen Z Offset ({pen_offset_z_mm:+.2f} mm): pen tip must extend BELOW nozzle tip "
+                "(negative offset, e.g. -10.0 mm) so nozzle clears paper."
+            )
+        nozzle_to_pen_sep = abs(float(pen_offset_z_mm))
+        if enforce_nozzle_clearance and nozzle_to_pen_sep < min_nozzle_clearance_mm - 0.05:
+            raise MachineConfigError(
+                f"Nozzle-to-pen Z separation ({nozzle_to_pen_sep:.2f} mm from offset_z={pen_offset_z_mm:+.2f}) "
+                f"is below required nozzle clearance ({min_nozzle_clearance_mm:.1f} mm)."
+            )
+
+        stack_total = round(
+            plate_thickness_mm
+            + spacer_thickness_mm
+            + additional_mounting_height_mm
+            + (notebook_thickness_mm if notebook_installed else 0.0),
+            3,
+        )
+        eff_surface_z = round(float(paper_surface_reference_mm) + stack_total, 3)
+        # Validate pen-down contact leaves >= min_nozzle_clearance above total surface height
+        actual_nozzle_clr = float(pen_contact_z_mm) - eff_surface_z
+        if enforce_nozzle_clearance and actual_nozzle_clr < min_nozzle_clearance_mm - 0.05:
+            raise MachineConfigError(
+                f"Manual Pen-Down Z ({pen_contact_z_mm:.2f} mm) leaves only {actual_nozzle_clr:.2f} mm "
+                f"nozzle clearance above paper surface ({eff_surface_z:.2f} mm); minimum {min_nozzle_clearance_mm:.1f} mm required."
+            )
+        if pen_up_z_mm < pen_contact_z_mm + 2.0:
+            raise MachineConfigError(
+                f"Pen-Up Z ({pen_up_z_mm:.2f} mm) must clear Pen-Down Z ({pen_contact_z_mm:.2f} mm) by >= 2.0 mm."
+            )
+        if safe_travel_z_mm < pen_up_z_mm:
+            raise MachineConfigError(
+                f"Safe travel Z ({safe_travel_z_mm:.2f} mm) must be >= Pen-Up Z ({pen_up_z_mm:.2f} mm)."
+            )
+
+        return self.model_copy(
+            update={
+                "calibration_method": "manual",
+                "surface_mode": "raised_notebook" if (notebook_installed or stack_total > 1.0) else "flat_sheet",
+                "notebook_installed": notebook_installed,
+                "notebook_preset_name": notebook_preset_name,
+                "target_nozzle_temp_c": 0,
+                "target_bed_temp_c": 0,
+                "paper_surface_reference_mm": float(paper_surface_reference_mm),
+                "bare_bed_z_reference_mm": float(paper_surface_reference_mm),
+                "bare_bed_reference_valid": True,
+                "coordinate_reference_lost": False,
+                "reference_lost_reason": "",
+                "plate_thickness_mm": float(plate_thickness_mm),
+                "spacer_thickness_mm": float(spacer_thickness_mm),
+                "additional_mounting_height_mm": float(additional_mounting_height_mm),
+                "notebook_thickness_mm": float(notebook_thickness_mm),
+                # measured_paper_surface_z_mm stores height above bare_bed_z_reference_mm so clearance = (Z - ref) - measured
+                "measured_paper_surface_z_mm": stack_total,
+                "nozzle_to_pen_z_offset_mm": round(nozzle_to_pen_sep, 3),
+                "min_nozzle_clearance_mm": float(min_nozzle_clearance_mm),
+                "enforce_nozzle_clearance": enforce_nozzle_clearance,
+                "pen_tip_offset_mm": 0.0,
+                "pen_mount_z_offset_mm": 0.0,
+                "pen_mount_type": pen_mount_type,
+                "pen_down_contact_offset_mm": 0.0,
+                "pen_contact_z_mm": round(float(pen_contact_z_mm), 3),
+                "pen_up_clearance_mm": round(float(pen_up_z_mm) - float(pen_contact_z_mm), 3),
+                "pen_up_z_mm": round(float(pen_up_z_mm), 3),
+                "safe_travel_clearance_mm": round(float(safe_travel_z_mm) - float(pen_contact_z_mm), 3),
+                "safe_travel_z_mm": round(float(safe_travel_z_mm), 3),
+                "calibrated_stack_total_mm": stack_total,
+                "is_calibrated": True,
+                "calibration_confirmed": True,
+                "calibrated_at": datetime.now(timezone.utc).isoformat(),
+                "machine_profile_version": "2.2",
+                "notes": notes,
+            }
+        )
 
     def save_verified_calibration(
         self,
@@ -420,21 +570,16 @@ class PenNozzleCalibration(BaseModel):
         if self.target_nozzle_temp_c != 0 or self.target_bed_temp_c != 0:
             errors.append("Heater targets MUST remain 0°C (nozzle and bed OFF) for pen plotting.")
         if self.coordinate_reference_lost or (
-            (self.is_raised_surface_active() or self.is_calibrated) and not self.bare_bed_reference_valid
+            self.calibration_method == "bare_bed_assisted"
+            and (self.is_raised_surface_active() or self.is_calibrated)
+            and not self.bare_bed_reference_valid
         ):
             errors.append(
                 self.reference_lost_reason
-                or "Machine bare-bed coordinate reference is invalid or lost. Remove notebook and re-home bare bed."
+                or "Machine coordinate reference is invalid or lost. Re-verify manual calibration before running."
             )
         if not self.is_calibrated or not self.calibration_confirmed:
-            errors.append("Pen and Nozzle / Paper Surface calibration is missing or unconfirmed.")
-
-        current_stack = self.estimated_stack_height_mm()
-        if self.is_calibrated and abs(current_stack - self.calibrated_stack_total_mm) > 1.0:
-            errors.append(
-                f"Configured stack height ({current_stack:.1f} mm) differs from calibrated stack "
-                f"({self.calibrated_stack_total_mm:.1f} mm). Recalibrate for the current notebook/plate thickness."
-            )
+            errors.append("Manual Pen and Nozzle calibration is missing or unconfirmed.")
 
         eff_down = self.effective_pen_down_z()
         eff_up = self.effective_pen_up_z()
@@ -454,7 +599,7 @@ class PenNozzleCalibration(BaseModel):
                 )
 
         if self.is_calibrated and self.is_raised_surface_active():
-            expected_min = self.measured_paper_surface_z_mm - (
+            expected_min = self.effective_surface_z_mm() - (
                 0.25 if self.pen_mount_type == "rigid" else self.max_pen_compression_mm
             )
             if eff_down < expected_min - 0.1:
@@ -539,13 +684,13 @@ def build_preflight_checklist(
         ),
         PreflightCheckItem(
             "heaters_off",
-            "Both heaters OFF (0°C)",
+            "Heaters uncommanded (0°C ambient)",
             bool(ps.target_nozzle_temp_c == 0 and ps.target_bed_temp_c == 0),
-            f"Nozzle={ps.target_nozzle_temp_c}°C (M104 S0), Bed={ps.target_bed_temp_c}°C (M140 S0)",
+            f"Nozzle={ps.target_nozzle_temp_c}°C, Bed={ps.target_bed_temp_c}°C (zero heating commands emitted)",
         ),
         PreflightCheckItem(
             "paper_calibrated",
-            "Pen, Nozzle & Paper Surface calibrated",
+            "Manual Pen & Nozzle calibration complete",
             bool(ps.is_calibrated and machine.is_calibrated and cal_ok),
             "Calibrated & confirmed" if (ps.is_calibrated and machine.is_calibrated and cal_ok) else (cal_errs[0] if cal_errs else "Calibration required"),
         ),
@@ -569,9 +714,14 @@ def build_preflight_checklist(
         ),
         PreflightCheckItem(
             "pen_offset",
-            "Pen & Nozzle XY/Z offsets calibrated",
-            bool(ps.is_calibrated),
-            f"XY({machine.pen_offset_x_mm:.1f}, {machine.pen_offset_y_mm:.1f}) mm, Vertical sep {ps.effective_pen_extension_below_nozzle_mm():.2f} mm",
+            "Signed Pen XY/Z offsets configured",
+            bool(
+                math.isfinite(machine.pen_offset_x_mm)
+                and math.isfinite(machine.pen_offset_y_mm)
+                and math.isfinite(machine.pen_offset_z_mm)
+                and machine.pen_offset_z_mm < 0.0
+            ),
+            f"X={machine.pen_offset_x_mm:+.1f}, Y={machine.pen_offset_y_mm:+.1f}, Z={machine.pen_offset_z_mm:+.1f} mm (pen relative to nozzle)",
         ),
         PreflightCheckItem(
             "pen_up",
@@ -593,9 +743,9 @@ def build_preflight_checklist(
         ),
         PreflightCheckItem(
             "bed_probe",
-            "Bed & coordinate reference valid",
-            bool(ps.bare_bed_reference_valid and not ps.coordinate_reference_lost),
-            ps.reference_lost_reason if ps.coordinate_reference_lost else ("Valid" if ps.bare_bed_reference_valid else "Bare-bed homing reference not confirmed"),
+            "Coordinate reference valid (manual ref)",
+            bool(not ps.coordinate_reference_lost and (ps.calibration_method == "manual" or ps.bare_bed_reference_valid)),
+            ps.reference_lost_reason if ps.coordinate_reference_lost else f"Valid ({ps.calibration_method}, surface ref={machine.paper_surface_reference_mm:.2f} mm)",
         ),
         PreflightCheckItem(
             "gcode_z_valid",

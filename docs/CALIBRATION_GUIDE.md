@@ -1,42 +1,32 @@
-# Anycubic Kobra 2 Neo Pen-Plotting Calibration Guide
+# Anycubic Kobra 2 Neo One-Time Setup & Verification Guide
 
-> **Safety Warning:** Never start a physical plot without verifying pen-mount clearance, paper clamps, and Z heights. The default machine profile is uncalibrated (`is_calibrated = false`) until you complete physical checks.
+> **Safety Warning:** Nominal offset values (`+65.0, 0.0, -10.0 mm`) and pause command defaults are initial hardware reference estimates ONLY. Complete this one-time hardware verification on a blank sheet before running unattended jobs, and **do NOT claim physical M0/M25 or offset compatibility without testing on the actual printer**. During normal operation, users only enter document content, book thickness (mm), and page orientation.
 
-## Prerequisites
+## 1. Persistent Hardware Profile (`Hardware: Printer Profile`)
 
-1. A rigid, compliant (spring-loaded) pen holder mounted securely to the printhead carriage.
-2. A flat sheet of paper (default template: `148 x 195 mm`, fitting comfortably inside the `220 x 220 mm` bed) taped or clipped flat outside the usable writing bounds.
-3. A FAT32-formatted MicroSD card for transferring calibration and job `.gcode` files.
+Configure once and reuse across all documents:
+- **Printer Model:** Anycubic Kobra 2 Neo (`220 × 220 × 250 mm` bed, Marlin firmware)
+- **Pen Mounting Geometry (`pen_tip_relative_to_nozzle`):**
+  - **Offset X (`+65.0 mm` nominal):** Pen tip mounted ~65 mm right of nozzle tip.
+  - **Offset Y (`0.0 mm` nominal):** Aligned along Y with nozzle tip.
+  - **Offset Z (`-10.0 mm` nominal, configurable):** Pen tip extends ~10 mm **below** nozzle tip so `carriage_z = target_pen_z - pen_offset_z_mm` keeps the nozzle clear of paper/book surfaces.
+- **Lift, Pressure & Speeds:**
+  - `pen_lift_height_mm` (default `5.0 mm`), `safe_travel_lift_mm` (default `12.0 mm`), `writing_pressure_offset_mm` (`0.0 mm` default), printable X/Y bounds (`10..210 mm`), writing speed (`1500 mm/min`), travel speed (`3600 mm/min`).
+- **Firmware Pause Command:** `SEPARATE_FILES` (safest default until `M25` or `M0` is tested on the printer).
 
-## Step-by-Step Calibration
+## 2. One-Time Verification Procedure (Not Repeated Per Book)
 
-1. **Measure Pen Mount Offsets (`pen_offset_x_mm`, `pen_offset_y_mm`)**:
-   - Measure the horizontal offset from the printer's nozzle center to your mounted pen tip.
-   - Enter these values on the **Printer Configuration** page.
-2. **Home Axes (Step 1 in Calibration Page)**:
-   - Confirm the pen tip sits **above** the inductive bed probe / nozzle so homing Z does not crash the pen into the bed, or remove the pen during initial homing.
-   - Export and run **1. Home Axes** from MicroSD.
-3. **Verify XY Paper Origin (Step 2)**:
-   - Run **2. Determine / Check XY Origin** (`M0` pause). Check whether the pen tip sits above the paper's front-left corner (`origin_x_mm`, `origin_y_mm`). Adjust until aligned.
-4. **Dry-Run Paper Perimeter (Step 3)**:
-   - Run **3. Test XY Movement** at `z_pen_up_mm` to confirm the pen clears all tape/clips at all four corners.
-5. **Calibrate Z Pen-Up and Z Pen-Down (Steps 4–7)**:
-   - Use **4. Determine Z Pen-Up Position** to verify the pen clears the paper by `3–6 mm` without dragging.
-   - Lower `z_pen_down_mm` gradually in `0.2 mm` increments using **5/6. Test Paper Contact** until the pen touches paper cleanly with gentle spring compression.
-   - Account for `paper_thickness_mm` (default `0.10 mm` for standard 80 gsm paper).
-6. **Run Full Calibration Pattern (Steps 8–9)**:
-   - Export **9. Generate Full Calibration Pattern** and run on scrap paper.
-   - Inspect corner squareness, diagonal pen-up transitions (zero drag marks), line consistency, and writing speed.
-7. **Save & Mark Calibrated**:
-   - Enter your verified measurements in **Calibration → Record Verified Calibration Measurements**, check *"I physically verified these measurements on the printer"*, and click **Save Calibration Record & Apply**.
+1. Open **Hardware: Printer Profile** and confirm bed limits, mounting XY offsets, lift height, and pause mode.
+2. Open **Hardware: Offset & Pause Verify** on a blank sheet (book thickness `0 mm`):
+   - **Measure actual pen-to-nozzle Z offset**: do not assume `-10.0 mm` is exact; verify slow `Low-Force Test Pen Contact` (`pen_contact_jog`) and adjust `Nozzle-to-Pen Z Offset` until pen touches paper lightly while nozzle keeps clear (`>= 2.5 mm` minimum, `>= 10 mm` nominal).
+   - **Dry-Run XY Alignment**: run `Move Pen Above Paper Origin` and `Dry-Run Paper Perimeter`.
+   - **Verify Firmware Pause / Resume**: run `Test Firmware Pause / Resume Alignment (M25 / M0)`. Confirm the printer lifts cleanly, parks, pauses cleanly on `M25` or `M0`, displays `M117`, and resumes aligned without XY/Z drift. Do **not** assume `M0` works on Kobra 2 Neo stock firmware without running this check.
+   - Check verification and click **Validate & Save Manual Calibration**.
 
-## Plotting Diagrams + Handwriting
+## 3. Normal Workflow (No Calibration Required)
 
-- Diagrams use the **exact same calibrated XY bed bounds and Z pen-up/pen-down heights** as handwritten text via the unified `DrawingDocument` pipeline.
-- Every discontinuous box, connector, arrowhead, and handwritten label executes an explicit `G0 Z{z_pen_up}` lift before rapid travel and `G1 Z{z_pen_down}` before drawing.
-- Before plotting pages containing dense diagrams, check **G-Code Simulator** for pen-lift count, estimated duration, and out-of-bounds alerts, and ensure your pen tip does not bleed/smudge on repeated corner overlaps.
+After one-time setup, enter/import document content, enter **Book / Page Thickness (mm)** (plus optional per-page turn delta), choose **Portrait** or **Landscape**, generate and approve the **Handwriting Preview**, and export G-code. Z heights (`pen_down_z`, `pen_up_z`, `safe_travel_z`) are automatically calculated per page from your persistent profile + book thickness.
 
-## Important Firmware Notes
+## 4. Heating & Firmware Protections
 
-- HandWrite Studio **never** emits `M851` (Z-offset override) or `M500` (EEPROM save), so your existing 3D printing Z-offset remains untouched.
-- Heating (`M104`/`M109`/`M140`/`M190`) and filament extrusion (`E` axis) are disabled and blocked by the G-code validator.
+- HandWrite Studio emits **no** heating commands (`M104`, `M109`, `M140`, `M190`), **no** extrusion (`E`), **no** auto-leveling (`G29`), and **no** EEPROM writes (`M500`, `M851`).

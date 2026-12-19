@@ -6,6 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from core.geometry.transforms import nozzle_to_pen_tip_xy
 from core.printer.machine_profile import MachineProfile
 from ui.theme import get_palette
 
@@ -47,8 +48,11 @@ class PlateRelationshipWidget(QWidget):
             return
 
         m = self._machine
-        max_w = max(m.bed_width_mm, m.plate_origin_x_mm + m.plate_x_mm, m.origin_x_mm + self._paper_w) + 20.0
-        max_h = max(m.bed_depth_mm, m.plate_origin_y_mm + m.plate_y_mm, m.origin_y_mm + self._paper_h) + 20.0
+        ux0, uy0, ux1, uy1 = m.effective_usable_bounds()
+        pen_tl = nozzle_to_pen_tip_xy(ux0, uy0, offset_x_mm=m.pen_offset_x_mm, offset_y_mm=m.pen_offset_y_mm)
+        pen_br = nozzle_to_pen_tip_xy(ux1, uy1, offset_x_mm=m.pen_offset_x_mm, offset_y_mm=m.pen_offset_y_mm)
+        max_w = max(m.bed_width_mm, m.plate_origin_x_mm + m.plate_x_mm, m.origin_x_mm + self._paper_w, pen_br.x) + 20.0
+        max_h = max(m.bed_depth_mm, m.plate_origin_y_mm + m.plate_y_mm, m.origin_y_mm + self._paper_h, pen_br.y) + 20.0
 
         w, h = self.width(), self.height()
         pad = 24.0
@@ -71,9 +75,8 @@ class PlateRelationshipWidget(QWidget):
         painter.setPen(QPen(QColor(pal.primary_accent), 1.6, Qt.PenStyle.DashLine))
         painter.drawRect(plate_r)
 
-        # 3. Calibrated Effective Usable Travel Region
-        ux0, uy0, ux1, uy1 = m.effective_usable_bounds()
-        travel_r = _rect(ux0, uy0, ux1 - ux0, uy1 - uy0)
+        # 3. Reachable Pen-Tip Travel Zone (nozzle usable bounds shifted by signed pen offset)
+        travel_r = _rect(pen_tl.x, pen_tl.y, ux1 - ux0, uy1 - uy0)
         painter.fillRect(travel_r, QColor(57, 131, 84, 34))
         painter.setPen(QPen(QColor("#2E7D4F"), 1.6, Qt.PenStyle.SolidLine))
         painter.drawRect(travel_r)
@@ -105,8 +108,8 @@ class PlateRelationshipWidget(QWidget):
         painter.setPen(QColor(pal.primary_text))
         legend = (
             f"Bed: {m.bed_width_mm:.0f}×{m.bed_depth_mm:.0f}  |  "
-            f"Plate: {m.plate_x_mm:.0f}×{m.plate_y_mm:.0f}  |  "
-            f"Usable Travel: {ux1 - ux0:.1f}×{uy1 - uy0:.1f} mm  |  "
+            f"Offset(P-N): ({m.pen_offset_x_mm:+.1f},{m.pen_offset_y_mm:+.1f},{m.pen_offset_z_mm:+.1f})  |  "
+            f"Usable: {ux1 - ux0:.0f}×{uy1 - uy0:.0f}  |  "
             f"Sheet: {self._paper_w:.0f}×{self._paper_h:.0f} mm"
         )
         painter.drawText(QRectF(6, h - 22, w - 12, 18), Qt.AlignmentFlag.AlignCenter, legend)

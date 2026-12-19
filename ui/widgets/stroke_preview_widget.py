@@ -221,6 +221,10 @@ def render_page_onto_painter(
     compiled_table_path: QPainterPath | None = None,
     compiled_pen_up_path: QPainterPath | None = None,
     exclude_element: tuple[str, str] | None = None,
+    printable_rect_mm: tuple[float, float, float, float] | None = None,
+    overflow_stroke_indices: set[int] | None = None,
+    page_number_text: str = "",
+    book_thickness_note: str = "",
 ) -> tuple[float, float, float]:
     """Render paper, ruled lines, cached vector paths, multi-pass overlays, and selection boxes cleanly.
 
@@ -250,6 +254,31 @@ def render_page_onto_painter(
     if show_margins:
         painter.setPen(QPen(QColor(pal.secondary_accent), 0.75 if compact_mode else 1.0, Qt.PenStyle.DashLine))
         painter.drawRect(QRectF(mx, my, mw, mh))
+
+    # Printer reachable printable area overlay in page coordinates
+    if printable_rect_mm is not None:
+        pr_x0, pr_y0, pr_x1, pr_y1 = printable_rect_mm
+        cx0 = max(0.0, min(pw, pr_x0))
+        cy0 = max(0.0, min(ph, pr_y0))
+        cx1 = max(cx0, min(pw, pr_x1))
+        cy1 = max(cy0, min(ph, pr_y1))
+        pr_rect = QRectF(
+            origin_x + cx0 * scale,
+            origin_y + cy0 * scale,
+            max(0.0, (cx1 - cx0) * scale),
+            max(0.0, (cy1 - cy0) * scale),
+        )
+        clips_sheet = pr_x0 > 0.05 or pr_y0 > 0.05 or pr_x1 < pw - 0.05 or pr_y1 < ph - 0.05
+        pr_col = QColor(pal.warning if clips_sheet else pal.success)
+        painter.setPen(QPen(pr_col, 1.0 if compact_mode else 1.5, Qt.PenStyle.DashDotLine))
+        painter.drawRect(pr_rect)
+        if not compact_mode and pr_rect.width() > 60:
+            painter.save()
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            painter.setPen(pr_col)
+            lbl = "Printer Printable Area (Clips Sheet)" if clips_sheet else "Printer Printable Area"
+            painter.drawText(pr_rect.adjusted(4, 2, -4, -2), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, lbl)
+            painter.restore()
         cols = getattr(drawing_page, "columns", 1) if drawing_page is not None else 1
         if cols > 1 and not compact_mode:
             col_gap = 6.0 * scale
@@ -428,6 +457,29 @@ def render_page_onto_painter(
         if compiled_table_path is not None and not compiled_table_path.isEmpty():
             _draw_mm_path(painter, compiled_table_path, origin_x=origin_x, origin_y=origin_y, scale=scale, pen=diagram_pen)
 
+    if overflow_stroke_indices:
+        oob_strokes = [
+            page.strokes[i]
+            for i in sorted(overflow_stroke_indices)
+            if 0 <= i < len(page.strokes)
+        ]
+        if oob_strokes:
+            oob_pen = QPen(
+                QColor(pal.error),
+                max(1.2, pen_width * 1.45),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            _draw_mm_path(
+                painter,
+                build_strokes_painter_path(oob_strokes),
+                origin_x=origin_x,
+                origin_y=origin_y,
+                scale=scale,
+                pen=oob_pen,
+            )
+
     # Preview-only semantic text-color highlight tint overlay (non-destructive)
     if drawing_page is not None and not compact_mode:
         for tb in drawing_page.text_blocks:
@@ -556,6 +608,19 @@ def render_page_onto_painter(
                 gy = origin_y + pos_mm * scale
                 painter.drawLine(QPointF(paper_rect.left(), gy), QPointF(paper_rect.right(), gy))
 
+    # Page number badge & book-thickness Z compensation summary footer
+    if page_number_text or (book_thickness_note and not compact_mode):
+        painter.save()
+        footer_rect = paper_rect.adjusted(6.0, 4.0, -6.0, -3.0)
+        painter.setFont(QFont("Segoe UI", 7 if compact_mode else 8, QFont.Weight.DemiBold))
+        if page_number_text:
+            painter.setPen(QColor(pal.secondary_text))
+            painter.drawText(footer_rect, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight, page_number_text)
+        if book_thickness_note and not compact_mode:
+            painter.setPen(QColor(pal.primary_accent))
+            painter.drawText(footer_rect, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft, book_thickness_note)
+        painter.restore()
+
     return origin_x, origin_y, scale
 
 
@@ -650,6 +715,10 @@ class StrokePreviewWidget(QWidget):
         self._show_rulers: bool = False
         self._show_margins: bool = True
         self._show_layout_bounds: bool = True
+        self._printable_rect_mm: tuple[float, float, float, float] | None = None
+        self._overflow_stroke_indices: set[int] = set()
+        self._page_number_text: str = ""
+        self._book_thickness_note: str = ""
         self._inline_editor: InlineTextEditOverlay | None = None
         self._inline_target: tuple[str, Any] | None = None
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -851,6 +920,21 @@ class StrokePreviewWidget(QWidget):
     def set_multipass_overlay(self, pass_plans: list, active_pass_index: int | None = None) -> None:
         self._pass_plans = list(pass_plans or [])
         self._active_pass_index = active_pass_index
+        self._invalidate_pixmap_cache()
+        self.update()
+
+    def set_plotter_overlay(
+        self,
+        *,
+        printable_rect_mm: tuple[float, float, float, float] | None = None,
+        overflow_stroke_indices: set[int] | list[int] | None = None,
+        page_number_text: str = "",
+        book_thickness_note: str = "",
+    ) -> None:
+        self._printable_rect_mm = printable_rect_mm
+        self._overflow_stroke_indices = set(overflow_stroke_indices or ())
+        self._page_number_text = str(page_number_text or "")
+        self._book_thickness_note = str(book_thickness_note or "")
         self._invalidate_pixmap_cache()
         self.update()
 
@@ -1509,6 +1593,10 @@ class StrokePreviewWidget(QWidget):
             self._show_margins,
             self._show_layout_bounds,
             self._show_rulers,
+            self._printable_rect_mm,
+            tuple(sorted(self._overflow_stroke_indices)),
+            self._page_number_text,
+            self._book_thickness_note,
             self._active_pass_index,
             len(self._pass_plans),
             self._selected_kind,
@@ -1553,6 +1641,10 @@ class StrokePreviewWidget(QWidget):
                 compiled_diag_path=self._compiled_diag_path if self._drag_exclude_key is None else None,
                 compiled_pen_up_path=self._compiled_pen_up_path,
                 exclude_element=self._drag_exclude_key,
+                printable_rect_mm=self._printable_rect_mm,
+                overflow_stroke_indices=self._overflow_stroke_indices,
+                page_number_text=self._page_number_text,
+                book_thickness_note=self._book_thickness_note,
             )
             cache_painter.end()
             self._base_cache_pixmap = pix

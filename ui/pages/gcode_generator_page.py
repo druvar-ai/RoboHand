@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from app.container import ServiceContainer
@@ -30,10 +31,9 @@ from core.gcode.compatibility import (
 from core.gcode.models import GCodeGenerationConfig, GeneratedGCode
 from core.printer.multipass import MultiPassDocumentPlan
 from core.security import atomic_write_text
-from ui.dialogs.confirm_dialog import confirm_destructive_action, confirm_physical_export
+from ui.dialogs.confirm_dialog import confirm_destructive_action
 from ui.dialogs.reposition_checkpoint_dialog import RepositionCheckpointDialog
 from ui.pages.base_page import BasePage
-from ui.widgets.paper_surface_safety_widget import PaperSurfaceSafetyWidget
 
 
 class GCodeGeneratorPage(BasePage):
@@ -155,13 +155,32 @@ class GCodeGeneratorPage(BasePage):
         self.outdated_banner.setVisible(False)
         self.root_layout.addWidget(self.outdated_banner)
 
-        self.paper_surface_widget = PaperSurfaceSafetyWidget(container)
-        self.paper_surface_widget.calibration_changed.connect(self._on_external_doc_changed)
-        self.root_layout.addWidget(self.paper_surface_widget)
+        self.approval_bar = QWidget()
+        app_lay = QHBoxLayout(self.approval_bar)
+        app_lay.setContentsMargins(8, 6, 8, 6)
+        self.approval_lbl = QLabel(
+            "Preview approval required before exporting G-code: inspect layout, bounds, and book thickness first."
+        )
+        self.approval_lbl.setWordWrap(True)
+        self.approval_lbl.setStyleSheet(
+            "background-color: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "border-radius: 6px; padding: 6px 10px; font-weight: 600;"
+        )
+        self.review_preview_btn = QPushButton("Review & Approve in Preview →")
+        self.review_preview_btn.setProperty("secondary", True)
+        self.review_preview_btn.clicked.connect(lambda: self.navigate_requested.emit("handwriting_preview"))
+        app_lay.addWidget(self.approval_lbl, 1)
+        app_lay.addWidget(self.review_preview_btn)
+        self.approval_bar.setVisible(False)
+        self.root_layout.addWidget(self.approval_bar)
 
         opts_row = QHBoxLayout()
-        self.cb_pause = QCheckBox("Insert M0 Page-Swap Pause Between Pages")
+        self.cb_pause = QCheckBox("Pause Between Pages (Configured Firmware Command)")
         self.cb_pause.setChecked(True)
+        self.cb_pause.setToolTip(
+            "Inserts safe pen lift, park move, page-turn message (M117), and configured pause command "
+            "(or exports per-page files when set to SEPARATE_FILES)."
+        )
         self.cb_accel = QCheckBox("Emit M204 Acceleration Limit")
         self.export_target_combo = QComboBox()
         self.export_target_combo.addItem("Target: Native Pen Plotter G-code", "native_plotter")
@@ -219,17 +238,18 @@ class GCodeGeneratorPage(BasePage):
         has_gen = gen is not None
         is_outdated = bool(has_gen and st.gcode_outdated)
         is_valid = bool(has_gen and gen.validation_report.is_valid)
+        is_approved = bool(st.preview_approved)
 
         self.outdated_banner.setVisible(is_outdated)
+        self.approval_bar.setVisible(has_traj and not is_approved)
         self.gen_btn.setEnabled(has_traj and has_machine)
         self.validate_btn.setEnabled(has_gen and has_machine)
         self.sim_btn.setEnabled(has_gen and has_machine)
         self.checkpoint_btn.setEnabled(bool(has_gen and gen.pause_count > 0))
-        self.export_btn.setEnabled(has_gen and is_valid and not is_outdated)
+        self.export_btn.setEnabled(has_gen and is_valid and not is_outdated and is_approved)
         self.export_pass_btn.setEnabled(
-            bool(has_gen and is_valid and not is_outdated and len(gen.per_pass_gcode) > 1)
+            bool(has_gen and is_valid and not is_outdated and is_approved and len(gen.per_pass_gcode) > 1)
         )
-        self.paper_surface_widget.refresh()
 
     def _generate(self) -> None:
         st = self.container.active_state
@@ -245,6 +265,9 @@ class GCodeGeneratorPage(BasePage):
 
         cfg = GCodeGenerationConfig(
             orientation=st.page_config.orientation,
+            book_thickness_mm=st.page_config.book_thickness_mm,
+            page_turn_thickness_delta_mm=st.page_config.page_turn_thickness_delta_mm,
+            per_page_thickness_mm=dict(st.page_config.per_page_thickness_mm),
             writing_speed_mm_min=st.synthesis_config.writing_speed_mm_min,
             include_page_pause=self.cb_pause.isChecked(),
             emit_accel_limits=self.cb_accel.isChecked(),
@@ -282,7 +305,10 @@ class GCodeGeneratorPage(BasePage):
             QMessageBox.warning(self, "No Machine Profile", "Configure a machine profile first.")
             return
 
-        report = self.container.gcode_validator.validate(gen.combined_gcode, machine)
+        report = self.container.gcode_validator.validate(
+            gen.combined_gcode,
+            machine,
+        )
         gen.validation_report = report
         self._populate(gen)
         self._refresh_action_states()
@@ -294,8 +320,11 @@ class GCodeGeneratorPage(BasePage):
         status = "PASSED" if rep.is_valid else f"FAILED ({rep.error_count} errors)"
         mp_tag = f" | Passes: {gen.pass_count}, Pauses: {gen.pause_count}" if gen.pass_count > gen.page_count else ""
         stale_tag = " [OUTDATED]" if self.container.active_state.gcode_outdated else ""
+        thick_mm = self.container.active_state.page_config.book_thickness_mm
+        pause_mode = gen.pause_command_used or "SEPARATE_FILES"
         self.summary_label.setText(
             f"Validation: {status}{stale_tag} | Pages: {gen.page_count}{mp_tag} | "
+            f"Book: {thick_mm:.1f} mm | Pause: {pause_mode} | "
             f"Write: {gen.total_writing_length_mm:.1f} mm | "
             f"Lifts: {gen.pen_lifts} | Est. Time: {gen.estimated_duration_s:.1f} s [ESTIMATE]"
         )
@@ -354,15 +383,32 @@ class GCodeGeneratorPage(BasePage):
                 "Document geometry changed since G-code was generated. Click 'Generate & Validate' first.",
             )
             return
-        if not confirm_physical_export(
-            self,
-            is_calibrated=bool(machine.is_calibrated) if machine else False,
-            validation_valid=gen.validation_report.is_valid,
-            machine=machine,
-            validation_report=gen.validation_report,
-            gcode_outdated=st.gcode_outdated,
-        ):
+        if not st.preview_approved:
+            QMessageBox.warning(
+                self,
+                "Preview Approval Required",
+                "Please review and approve the handwriting preview before exporting G-code.",
+            )
             return
+        if machine is not None:
+            pc = st.page_config
+            pw, ph = pc.effective_dimensions()
+            ready, reasons = self.container.gcode_validator.validate_export_readiness(
+                gen.combined_gcode,
+                machine,
+                paper_width_mm=pw,
+                paper_height_mm=ph,
+                orientation=pc.orientation,
+                is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
+                require_verified_profile=False,
+            )
+            if not ready:
+                QMessageBox.critical(
+                    self,
+                    "Export Blocked — Safety Validation Failed",
+                    "Cannot export per-pass G-code until all safety checks pass:\n\n• " + "\n• ".join(reasons),
+                )
+                return
         out_dir = QFileDialog.getExistingDirectory(
             self,
             "Select Folder for Per-Pass G-Code Files",
@@ -443,6 +489,13 @@ class GCodeGeneratorPage(BasePage):
                 "Document geometry changed since G-code was generated. Click 'Generate & Validate' first.",
             )
             return
+        if not st.preview_approved:
+            QMessageBox.warning(
+                self,
+                "Preview Approval Required",
+                "Inspect and approve the handwriting preview before exporting G-code.",
+            )
+            return
 
         target = self.export_target_combo.currentData() or "native_plotter"
         if target == "inspection_preview":
@@ -465,15 +518,25 @@ class GCodeGeneratorPage(BasePage):
             self.status_message.emit(f"Exported annotated Inspection & Preview G-code to {dest.name}")
             return
 
-        if not confirm_physical_export(
-            self,
-            is_calibrated=bool(machine.is_calibrated) if machine else False,
-            validation_valid=gen.validation_report.is_valid,
-            machine=machine,
-            validation_report=gen.validation_report,
-            gcode_outdated=st.gcode_outdated,
-        ):
-            return
+        if machine is not None:
+            pc = st.page_config
+            pw, ph = pc.effective_dimensions()
+            ready, reasons = self.container.gcode_validator.validate_export_readiness(
+                gen.combined_gcode,
+                machine,
+                paper_width_mm=pw,
+                paper_height_mm=ph,
+                orientation=pc.orientation,
+                is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
+                require_verified_profile=False,
+            )
+            if not ready:
+                QMessageBox.critical(
+                    self,
+                    "Export Blocked — Safety Validation Failed",
+                    "Cannot export G-code until all safety checks pass:\n\n• " + "\n• ".join(reasons),
+                )
+                return
 
         out_str, _ = QFileDialog.getSaveFileName(
             self,
@@ -485,13 +548,12 @@ class GCodeGeneratorPage(BasePage):
             return
         dest = Path(out_str)
 
-        # Preserve separate per-pass files when unverified multi-pass pause is configured
-        unverified_multipass = (
-            len(gen.per_pass_gcode) > 1
-            and machine is not None
+        # Preserve separate per-pass or per-page files when firmware pause is unverified or SEPARATE_FILES is selected
+        unverified_pause = (
+            machine is not None
             and (not machine.pause_firmware_verified or machine.pause_command == "SEPARATE_FILES")
         )
-        if unverified_multipass:
+        if len(gen.per_pass_gcode) > 1 and unverified_pause:
             stem = dest.stem
             pass_paths = [dest.parent / f"{stem}_pass_{i + 1}.gcode" for i in range(len(gen.per_pass_gcode))]
             if not self._confirm_overwrite_if_needed(pass_paths):
@@ -507,6 +569,24 @@ class GCodeGeneratorPage(BasePage):
                 "Because firmware multi-pass pause is unverified or set to SEPARATE_FILES,\n"
                 "exported separate safe pass files instead of a single paused job:\n"
                 + "\n".join(f"- {p.name}" for p in pass_paths),
+            )
+            return
+
+        if len(gen.per_page_gcode) > 1 and unverified_pause:
+            stem = dest.stem
+            page_paths = [dest.parent / f"{stem}_page_{i + 1}.gcode" for i in range(len(gen.per_page_gcode))]
+            if not self._confirm_overwrite_if_needed(page_paths):
+                return
+            for ppath, pcode in zip(page_paths, gen.per_page_gcode):
+                atomic_write_text(ppath, pcode)
+            self.status_message.emit(
+                f"Exported {len(page_paths)} separate per-page files ({machine.pause_command if machine else 'SEPARATE_FILES'})"
+            )
+            QMessageBox.information(
+                self,
+                "Separate Per-Page Files Exported",
+                "Exported separate page G-code files for safe page-turning (or verify M25/M0 in Hardware Setup):\n"
+                + "\n".join(f"- {p.name}" for p in page_paths),
             )
             return
 
