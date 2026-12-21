@@ -632,6 +632,8 @@ class InlineTextEditOverlay(QPlainTextEdit):
 
     def __init__(self, initial_text: str, parent: QWidget | None = None) -> None:
         super().__init__(initial_text, parent)
+        self._finished: bool = False
+        self.setToolTip("Enter or Ctrl+Enter to apply • Shift+Enter for new line • Esc to cancel")
         self.setFrameShape(QPlainTextEdit.Shape.Box)
         self.setStyleSheet(
             "QPlainTextEdit {"
@@ -652,17 +654,26 @@ class InlineTextEditOverlay(QPlainTextEdit):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.cancel_requested.emit()
+            if not self._finished:
+                self._finished = True
+                self.cancel_requested.emit()
             return
-        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and (
-            event.modifiers() & Qt.KeyboardModifier.ControlModifier
-        ):
-            self.commit_requested.emit(self.toPlainText())
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+            mods = event.modifiers()
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+                return
+            if not self._finished:
+                self._finished = True
+                self.commit_requested.emit(self.toPlainText())
             return
         super().keyPressEvent(event)
 
     def focusOutEvent(self, event) -> None:
         super().focusOutEvent(event)
+        if self._finished or event.reason() == Qt.FocusReason.PopupFocusReason:
+            return
+        self._finished = True
         self.commit_requested.emit(self.toPlainText())
 
 
@@ -727,6 +738,7 @@ class StrokePreviewWidget(QWidget):
         self._drag_start_px = QPointF(0.0, 0.0)
         self._drag_last_px = QPointF(0.0, 0.0)
         self._drag_started_qdrag = False
+        self._click_text_candidate: str | None = None
         self._live_ghost_box: tuple[str, str, BBox] | None = None
         self._active_guides: list[tuple[str, float]] = []
 
@@ -883,10 +895,11 @@ class StrokePreviewWidget(QWidget):
         *,
         reset_zoom: bool = True,
     ) -> None:
+        self._close_inline_editor()
         self._drawing_page = drawing_page
         if drawing_page is not None:
             self._page_index = drawing_page.page_index
-            if page_traj is None:
+            if page_traj is None or len(page_traj.strokes) != len(drawing_page.all_strokes()):
                 from core.diagram.diagram_models import DrawingDocument
 
                 tmp_doc = DrawingDocument(pages=[drawing_page])
@@ -1176,6 +1189,7 @@ class StrokePreviewWidget(QWidget):
             return
 
         self._drag_started_qdrag = False
+        self._click_text_candidate = None
         self._last_dirty_rect = None
         if self._drawing_page is not None:
             ox, oy, scale = self._paper_transform()
@@ -1227,6 +1241,8 @@ class StrokePreviewWidget(QWidget):
                     if kind == "reserved":
                         self._drag_mode = "pan"
                     else:
+                        if kind == "text" and not shift_held:
+                            self._click_text_candidate = eid
                         self._drag_mode = f"move_{kind}"
                         self._drag_exclude_key = (kind, eid)
                         self._invalidate_pixmap_cache()
@@ -1344,14 +1360,26 @@ class StrokePreviewWidget(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         mode = self._drag_mode
         ghost = self._live_ghost_box
+        click_text_eid = self._click_text_candidate
+        moved_px = (event.position() - self._drag_start_px).manhattanLength()
         self._drag_mode = ""
         self._live_ghost_box = None
         self._drag_exclude_key = None
+        self._click_text_candidate = None
         self._active_guides.clear()
         self._invalidate_pixmap_cache()
 
         if self._drawing_page is None or ghost is None:
             self.update()
+            if (
+                event.button() == Qt.MouseButton.LeftButton
+                and self._drawing_page is not None
+                and click_text_eid is not None
+                and moved_px < 4.0
+                and self._selected_kind == "text"
+                and self._selected_id == click_text_eid
+            ):
+                self.begin_inline_edit_selected()
             return
 
         kind, eid, gb = ghost
@@ -1395,6 +1423,9 @@ class StrokePreviewWidget(QWidget):
             ed = self._inline_editor
             self._inline_editor = None
             self._inline_target = None
+            ed.blockSignals(True)
+            ed._finished = True
+            ed.hide()
             ed.deleteLater()
 
     def _on_inline_commit(self, text: str) -> None:
@@ -1413,10 +1444,13 @@ class StrokePreviewWidget(QWidget):
         """Open live inline text cursor overlay directly on selected text block or table cell."""
         if self._drawing_page is None:
             return False
-        self._close_inline_editor()
         ox, oy, scale = self._paper_transform()
 
         if self._selected_kind == "text" and self._selected_id:
+            if self._inline_editor is not None and self._inline_target == ("text", self._selected_id):
+                self._inline_editor.setFocus()
+                return True
+            self._close_inline_editor()
             tb = next((t for t in self._drawing_page.text_blocks if t.id == self._selected_id), None)
             if tb is None:
                 return False
@@ -1446,6 +1480,11 @@ class StrokePreviewWidget(QWidget):
                 if sel is not None
                 else tbl.cells[0]
             )
+            target = ("cell", (tbl.table_id, cell.row, cell.col))
+            if self._inline_editor is not None and self._inline_target == target:
+                self._inline_editor.setFocus()
+                return True
+            self._close_inline_editor()
             rect = QRect(
                 int(ox + cell.bbox_mm.x0 * scale),
                 int(oy + cell.bbox_mm.y0 * scale),
@@ -1457,10 +1496,11 @@ class StrokePreviewWidget(QWidget):
             ed.commit_requested.connect(self._on_inline_commit)
             ed.cancel_requested.connect(self._close_inline_editor)
             self._inline_editor = ed
-            self._inline_target = ("cell", (tbl.table_id, cell.row, cell.col))
+            self._inline_target = target
             ed.show()
             ed.setFocus()
             return True
+        self._close_inline_editor()
         return False
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:

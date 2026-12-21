@@ -21,6 +21,7 @@ from core.handwriting.red_ink_removal import RedInkRemover
 from core.handwriting.segmentation import HandwritingSegmenter
 from core.handwriting.synthesizer import HandwritingSynthesizer
 from core.printer.calibration import CalibrationService
+from core.printer.execution_controller import SafeDocumentExecutor
 from core.printer.machine_profile import MachineProfile
 from core.security import sanitize_filename
 from database.base import create_session_factory, create_sqlite_engine
@@ -63,6 +64,9 @@ class ServiceContainer:
             vectorizer=self.diagram_vectorizer,
         )
         self.calibration_service = CalibrationService()
+        self.execution_controller = SafeDocumentExecutor(
+            state_path=self.config.projects_dir / "execution_recovery_state.json"
+        )
         self.gcode_validator = GCodeValidator()
         self.gcode_generator = GCodeGenerator(validator=self.gcode_validator)
         self.project_manager = ProjectManager(self.config.projects_dir, self.repo)
@@ -96,15 +100,30 @@ class ServiceContainer:
         machines = self.repo.list_machine_profiles()
         if machines:
             rec = machines[0]
-            return rec.id, MachineProfile.model_validate_json(rec.config_json)
+            raw = MachineProfile.model_validate_json(rec.config_json)
+            upgraded = raw.with_upgraded_speed_defaults()
+            if upgraded != raw:
+                self.repo.upsert_machine_profile(
+                    name=upgraded.name,
+                    model_name=upgraded.model_name,
+                    profile_json_path=rec.profile_json_path,
+                    config_dict=upgraded.model_dump(mode="json"),
+                    is_calibrated=upgraded.is_calibrated,
+                )
+                if rec.profile_json_path:
+                    p = Path(rec.profile_json_path)
+                    if p.exists():
+                        upgraded.save_json(p)
+            return rec.id, upgraded
 
         template_path = self.config.machines_dir / "anycubic_kobra_2_neo.json"
         bundled_template = bundled_resources_root() / "profiles" / "machines" / "anycubic_kobra_2_neo.json"
         if not template_path.exists() and bundled_template.exists():
-            machine = MachineProfile.load_json(bundled_template)
+            machine = MachineProfile.load_json(bundled_template).with_upgraded_speed_defaults()
             machine.save_json(template_path)
         elif template_path.exists():
-            machine = MachineProfile.load_json(template_path)
+            machine = MachineProfile.load_json(template_path).with_upgraded_speed_defaults()
+            machine.save_json(template_path)
         else:
             machine = MachineProfile(name="Anycubic Kobra 2 Neo (Uncalibrated Template)")
             machine.save_json(template_path)

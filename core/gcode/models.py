@@ -18,10 +18,11 @@ class GCodeGenerationConfig(BaseModel):
     page_turn_thickness_delta_mm: float = Field(default=0.0, ge=-5.0, le=5.0)
     per_page_thickness_mm: dict[int, float] = Field(default_factory=dict)
     include_page_pause: bool = True
+    transition_wait_s: float = Field(default=3.0, ge=0.0, le=30.0)
     enable_multipass: bool = True
-    emit_accel_limits: bool = False
+    emit_accel_limits: bool = True
     decimal_places: int = Field(default=3, ge=2, le=4)
-    min_segment_length_mm: float = Field(default=0.02, ge=0.0, le=1.0)
+    min_segment_length_mm: float = Field(default=0.06, ge=0.0, le=1.0)
 
     def book_thickness_for_page(self, page_index: int, *, fallback_mm: float = 0.0) -> float:
         """Resolve effective book/page thickness (mm) for a 0-based page index."""

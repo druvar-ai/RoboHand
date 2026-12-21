@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -54,6 +55,7 @@ from core.document.editor_session import (
     undo_edit,
     update_table_structure,
 )
+from core.document.semantic_editor import edit_single_table_cell, edit_text_block_with_format
 from core.geometry.curves import page_to_svg
 from core.geometry.strokes import PageTrajectories
 from core.handwriting.cursive import HUMANIZATION_PRESETS, HumanizationSettings
@@ -399,6 +401,8 @@ class HandwritingPreviewPage(BasePage):
         self.preview_widget.table_resized.connect(self._on_canvas_table_resized)
         self.preview_widget.diagram_moved.connect(self._on_canvas_diagram_moved)
         self.preview_widget.diagram_resized.connect(self._on_canvas_diagram_resized)
+        self.preview_widget.inline_text_committed.connect(self._on_inline_text_committed)
+        self.preview_widget.inline_cell_committed.connect(self._on_inline_cell_committed)
         if hasattr(self.preview_widget, "library_diagram_dropped"):
             self.preview_widget.library_diagram_dropped.connect(self.insert_library_diagram_by_uid)
         self.preview_widget.request_move_prev_page.connect(lambda: self.move_selected_to_previous_page(interactive=True))
@@ -908,6 +912,32 @@ class HandwritingPreviewPage(BasePage):
         res = resize_diagram_block(st, st.selected_page_index, diagram_id, new_w_mm, machine=st.active_machine)
         self._apply_edit_result(res)
 
+    def _on_inline_text_committed(self, block_id: str, new_text: str) -> None:
+        st = self.container.active_state
+        res = edit_text_block_with_format(
+            st,
+            st.selected_page_index,
+            block_id,
+            new_text,
+            synthesizer=self.container.synthesizer,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
+    def _on_inline_cell_committed(self, table_id: str, row: int, col: int, new_text: str) -> None:
+        st = self.container.active_state
+        res = edit_single_table_cell(
+            st,
+            st.selected_page_index,
+            table_id,
+            row,
+            col,
+            new_text,
+            synthesizer=self.container.synthesizer,
+            machine=st.active_machine,
+        )
+        self._apply_edit_result(res)
+
     def move_diagram_to_page(self, src_page_idx: int, dest_page_idx: int, diagram_id: str) -> DocumentEditResult:
         return self._execute_element_page_transfer(
             src_page_idx,
@@ -1112,6 +1142,48 @@ class HandwritingPreviewPage(BasePage):
         )
         self._apply_edit_result(res)
 
+    def _prompt_edit_text_block_dialog(self, initial_text: str) -> tuple[str, bool]:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit Text Block")
+        dlg.resize(520, 260)
+        lay = QVBoxLayout(dlg)
+        hint = QLabel(
+            "Edit handwriting text (Enter or Ctrl+Enter to apply, Shift+Enter for new line, empty to delete):"
+        )
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        class _ApplyOnEnterTextEdit(QPlainTextEdit):
+            def keyPressEvent(self, event) -> None:
+                if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and not (
+                    event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                ):
+                    dlg.accept()
+                    return
+                super().keyPressEvent(event)
+
+        ed = _ApplyOnEnterTextEdit(initial_text, dlg)
+        ed.setMinimumHeight(140)
+        cursor = ed.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        ed.setTextCursor(cursor)
+        lay.addWidget(ed, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel_btn = QPushButton("Cancel", dlg)
+        cancel_btn.setProperty("secondary", True)
+        cancel_btn.clicked.connect(dlg.reject)
+        apply_btn = QPushButton("Apply", dlg)
+        apply_btn.setDefault(True)
+        apply_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(apply_btn)
+        lay.addLayout(btn_row)
+
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        return ed.toPlainText(), ok
+
     def edit_selected_element(self) -> None:
         st = self.container.active_state
         doc = st.drawing_document
@@ -1138,9 +1210,9 @@ class HandwritingPreviewPage(BasePage):
             tb = next((t for t in dpage.text_blocks if t.id == eid), None)
             if tb is None:
                 return
-            new_txt, ok = QInputDialog.getMultiLineText(self, "Edit Text Block", "Update block text:", tb.text)
-            if ok and new_txt.strip() and new_txt.strip() != tb.text.strip():
-                res = edit_text_block_content(
+            new_txt, ok = self._prompt_edit_text_block_dialog(tb.text)
+            if ok:
+                res = edit_text_block_with_format(
                     st,
                     st.selected_page_index,
                     eid,

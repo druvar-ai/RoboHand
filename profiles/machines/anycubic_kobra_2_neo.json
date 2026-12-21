@@ -1,7 +1,7 @@
 {
   "name": "Anycubic Kobra 2 Neo (Uncalibrated Template)",
   "model_name": "Anycubic Kobra 2 Neo",
-  "profile_version": "2.2",
+  "profile_version": "2.3",
   "firmware_flavor": "Marlin",
   "is_calibrated": false,
   "calibration_warning": "Uncalibrated nominal template. Offsets (+65.0, 0.0, -10.0 mm) are initial physical reference estimates for the side-mounted pen holder. Complete Manual Calibration before physical plotting.",
@@ -14,6 +14,11 @@
   "usable_max_y_mm": 210.0,
   "plate_x_mm": 230.0,
   "plate_y_mm": 230.0,
+  "home_x_mm": 0.0,
+  "home_y_mm": 0.0,
+  "home_offset_x_mm": 0.0,
+  "home_offset_y_mm": 0.0,
+  "home_coordinate_reference_confirmed": true,
   "origin_x_mm": 75.0,
   "origin_y_mm": 10.0,
   "paper_width_mm": 148.0,
@@ -30,26 +35,28 @@
   "vertical_offset_verified": false,
   "pause_command": "SEPARATE_FILES",
   "pause_firmware_verified": false,
+  "pause_settling_delay_s": 3.0,
   "safe_z_mm": 15.0,
   "z_pen_up_mm": 6.0,
   "z_pen_down_mm": 1.5,
   "min_allowed_z_mm": 0.0,
   "z_offset_adjustment_mm": 0.0,
-  "writing_speed_mm_min": 1500.0,
-  "travel_speed_mm_min": 3600.0,
-  "z_speed_mm_min": 600.0,
+  "writing_speed_mm_min": 3000.0,
+  "travel_speed_mm_min": 7200.0,
+  "z_speed_mm_min": 1200.0,
   "max_xy_speed_mm_min": 9000.0,
   "max_z_speed_mm_min": 1800.0,
-  "max_accel_xy_mm_s2": 1500.0,
+  "max_accel_xy_mm_s2": 1800.0,
   "max_accel_z_mm_s2": 200.0,
   "start_gcode_lines": [
     "G21 ; Set units to millimeters",
     "G90 ; Absolute positioning",
-    "G0 Z15.000 F600 ; Lift to safe Z travel height before XY rapid"
+    "G0 Z15.000 F1200 ; Lift to safe Z travel height before XY rapid"
   ],
   "end_gcode_lines": [
-    "G0 Z15.000 F600 ; Lift pen to safe Z height",
-    "G0 X10.000 Y200.000 F3000 ; Park carriage safely",
-    "M400 ; Wait for buffered moves to complete"
+    "G0 Z15.000 F1200 ; Lift pen to safe Z height",
+    "M400 ; Wait for buffered moves to complete before homing",
+    "G28 X Y ; Return XY carriage to actual home position safely (Z untouched)",
+    "M400 ; Wait for homing to complete"
   ]
 }

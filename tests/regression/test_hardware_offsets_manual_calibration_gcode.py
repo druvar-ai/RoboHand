@@ -223,10 +223,12 @@ def test_10_point_export_readiness_gcode_offsets_and_notebook_presets(container:
     gen = container.gcode_generator.generate(traj, m, GCodeGenerationConfig())
     assert gen.validation_report.is_valid, gen.validation_report.errors
 
-    # Verify XYZ only: zero E, zero M104/M109/M140/M190, zero G29
+    # Verify XYZ only: zero E, zero M104/M109/M140/M190, zero G29, zero bare G28 / G28 Z
     assert re.search(r"(?m)^[^;]*\bE[-+]?\d", gen.combined_gcode) is None
-    for forbidden in ("M104", "M109", "M140", "M190", "G29", "M420", "G28"):
+    for forbidden in ("M104", "M109", "M140", "M190", "G29", "M420", "G28 Z"):
         assert forbidden not in gen.combined_gcode
+    assert re.search(r"(?m)^[^;]*\bG28\s*(?:;|$)", gen.combined_gcode) is None
+    assert "G28 X Y" in gen.combined_gcode
     # Verify X carriage coords are shifted leftward by 65mm vs pen coordinates [75+12 ..]
     assert gen.validation_report.min_x_seen is not None and gen.validation_report.min_x_seen >= 10.0
     assert gen.validation_report.max_x_seen is not None and gen.validation_report.max_x_seen <= 210.0
@@ -256,7 +258,7 @@ def test_10_point_export_readiness_gcode_offsets_and_notebook_presets(container:
     ok_oob, r_oob = validator.validate_export_readiness(gen.combined_gcode, oob_m)
     assert not ok_oob and any("exceeds usable printer limits" in r for r in r_oob)
 
-    # Assignment notebook multi-pass preserves 2-second boundary pause G4 P2000 + repositioning workflow
+    # Assignment notebook multi-pass preserves 3-second boundary wait G4 P3000 + safe XY homing + repositioning workflow
     pc_assign = PageConfig(preset="Assignment Notebook", notebook_thickness_mm=14.0, is_confirmed=True)
     assert pc_assign.effective_dimensions() == pytest.approx((185.0, 310.0))
     long_txt = "\n".join(f"Assignment Notebook line {i:02d}: Y-boundary pause check." for i in range(1, 28))
@@ -264,4 +266,5 @@ def test_10_point_export_readiness_gcode_offsets_and_notebook_presets(container:
     mp_gen = container.gcode_generator.generate(mp_traj, m, GCodeGenerationConfig(enable_multipass=True))
     assert mp_gen.validation_report.is_valid
     assert mp_gen.pass_count >= 2
-    assert "G4 P2000" in mp_gen.combined_gcode
+    assert "G4 P3000" in mp_gen.combined_gcode
+    assert "G28 X Y" in mp_gen.combined_gcode

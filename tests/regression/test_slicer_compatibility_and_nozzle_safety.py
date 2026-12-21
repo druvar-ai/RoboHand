@@ -188,5 +188,6 @@ def test_nozzle_10mm_clearance_collision_envelope_and_variable_thickness(contain
     mp_gen = container.gcode_generator.generate(mp_traj, good_m, GCodeGenerationConfig(enable_multipass=True))
     assert mp_gen.validation_report.is_valid
     assert mp_gen.pass_count >= 2
-    assert "G4 P2000" in mp_gen.combined_gcode  # 2s boundary settling pause before manual repositioning
+    assert "G4 P3000" in mp_gen.combined_gcode  # 3s boundary wait + safe XY homing before next section
+    assert "G28 X Y" in mp_gen.combined_gcode
     assert "Steppers held / coordinate reference preserved" in mp_gen.combined_gcode

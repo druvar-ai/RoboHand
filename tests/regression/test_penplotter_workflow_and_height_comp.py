@@ -281,23 +281,29 @@ def test_multipage_pause_resume_and_coordinate_accuracy(
     assert gen.pause_count >= 1
     assert gen.pause_command_used == pause_cmd
     assert "PAGE TURN CHECKPOINT" in gen.combined_gcode
-    assert "M117 Turn to Page 2" in gen.combined_gcode
+    assert "M117 Next: Page 2" in gen.combined_gcode
+    assert "G4 P3000" in gen.combined_gcode
+    assert "G28 X Y" in gen.combined_gcode
+    assert "G4 P40" in gen.combined_gcode
 
     non_comment_lines = [ln.split(";", 1)[0].strip() for ln in gen.combined_gcode.splitlines() if ln.split(";", 1)[0].strip()]
     if expect_cmd_emitted:
         assert pause_cmd in non_comment_lines
         p_idx = non_comment_lines.index(pause_cmd)
-        # Verify safe Z lift and park precede pause, and G21/G90 + safe Z follow resume
-        pre = non_comment_lines[max(0, p_idx - 4):p_idx]
+        # Verify safe Z lift, M400, XY homing, 3s dwell precede pause, and G21/G90 + safe Z follow resume
+        pre = non_comment_lines[max(0, p_idx - 7):p_idx]
         post = non_comment_lines[p_idx + 1:p_idx + 5]
         assert any("Z28.000" in c for c in pre)
         assert "M400" in pre
+        assert "G28 X Y" in pre
+        assert "G4 P3000" in pre
         assert "G21" in post and "G90" in post
         assert any("Z28.000" in c for c in post)
     else:
         assert "M0" not in non_comment_lines
         assert "M25" not in non_comment_lines
-        assert "SEPARATE_FILES mode selected" in gen.combined_gcode
+        assert "G4 P3000" in non_comment_lines
+        assert "G28 X Y" in non_comment_lines
 
     # Verify Page 2 strokes after resume inside combined G-code AND standalone per-page file retain exact coordinates
     p2_combined = extract_gcode_strokes_in_page_coords(

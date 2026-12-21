@@ -66,7 +66,7 @@ class SynthesisConfig(BaseModel):
     word_spacing_scale: float = Field(default=1.0, ge=0.5, le=3.0)
     line_spacing_mm: float = Field(default=10.0, ge=4.0, le=40.0)
     paragraph_spacing_mm: float = Field(default=5.0, ge=0.0, le=40.0)
-    writing_speed_mm_min: float = Field(default=1500.0, gt=60.0, le=12000.0)
+    writing_speed_mm_min: float = Field(default=3000.0, gt=60.0, le=12000.0)
 
     # Naturalness & determinism
     natural_variation: float = Field(default=0.35, ge=0.0, le=1.0)
@@ -245,6 +245,7 @@ class HandwritingSynthesizer:
         cur_page_blocks: list[dict[str, Any]] = []
         cur_block_start_idx: int = 0
         cur_block_lines: list[str] = []
+        cur_block_origin_y: float | None = None
         cursor_y = initial_baseline_y
         extracted_glyphs_used = 0
         fallback_glyphs_used = 0
@@ -256,7 +257,7 @@ class HandwritingSynthesizer:
         baseline_jitters_mm: list[float] = []
 
         def _commit_text_block() -> None:
-            nonlocal cur_block_start_idx, cur_block_lines
+            nonlocal cur_block_start_idx, cur_block_lines, cur_block_origin_y
             end_idx = len(cur_page_strokes)
             if end_idx > cur_block_start_idx and any(ln.strip() for ln in cur_block_lines):
                 cur_page_blocks.append(
@@ -264,10 +265,22 @@ class HandwritingSynthesizer:
                         "text": "\n".join(cur_block_lines),
                         "start_idx": cur_block_start_idx,
                         "end_idx": end_idx,
+                        "anchor_x_mm": round(x_min, 3),
+                        "anchor_y_mm": round(
+                            cur_block_origin_y
+                            if cur_block_origin_y is not None
+                            else max(
+                                y_min,
+                                initial_baseline_y
+                                - (eff_writing_size * 0.65 if cfg.paper_type == "ruled" else eff_writing_size),
+                            ),
+                            3,
+                        ),
                     }
                 )
             cur_block_start_idx = end_idx
             cur_block_lines = []
+            cur_block_origin_y = None
 
         def _maybe_add_ruled_strokes(target_strokes: list[VectorStroke]) -> tuple[list[VectorStroke], int]:
             if cfg.paper_type == "ruled" and cfg.draw_ruled_lines and ruled_baselines:
@@ -286,7 +299,7 @@ class HandwritingSynthesizer:
 
         def _flush_page() -> None:
             nonlocal cur_page_strokes, cur_page_text_lines, cur_page_blocks
-            nonlocal cur_block_start_idx, cur_block_lines, cursor_y
+            nonlocal cur_block_start_idx, cur_block_lines, cur_block_origin_y, cursor_y
             _commit_text_block()
             final_strokes, guide_offset = _maybe_add_ruled_strokes(cur_page_strokes)
             blocks_shifted = [
@@ -294,6 +307,8 @@ class HandwritingSynthesizer:
                     "text": b["text"],
                     "start_idx": b["start_idx"] + guide_offset,
                     "end_idx": b["end_idx"] + guide_offset,
+                    "anchor_x_mm": b.get("anchor_x_mm"),
+                    "anchor_y_mm": b.get("anchor_y_mm"),
                 }
                 for b in cur_page_blocks
             ]
@@ -318,6 +333,7 @@ class HandwritingSynthesizer:
             cur_page_blocks = []
             cur_block_start_idx = 0
             cur_block_lines = []
+            cur_block_origin_y = None
             cursor_y = initial_baseline_y
 
         for ep_idx, page_raw in enumerate(explicit_pages):
@@ -352,6 +368,12 @@ class HandwritingSynthesizer:
                 for line_tokens in wrapped_lines:
                     if cursor_y + eff_writing_size * 0.36 > y_max:
                         _flush_page()
+
+                    if cur_block_origin_y is None:
+                        cur_block_origin_y = max(
+                            y_min,
+                            cursor_y - (eff_writing_size * 0.65 if cfg.paper_type == "ruled" else eff_writing_size),
+                        )
 
                     cursor_x = x_min
                     line_text_rendered: list[str] = []
@@ -976,7 +998,7 @@ class HandwritingSynthesizer:
                         cursor_x=cx,
                         cursor_y=cursor_y,
                         x_min=x_start,
-                        y_min=origin_y_mm,
+                        y_min=max(cfg.margin_top_mm, origin_y_mm - eff_writing_size * 0.5),
                         x_max=x_end,
                         y_max=origin_y_mm + 2000.0,
                         eff_writing_size=eff_writing_size,

@@ -77,6 +77,7 @@ def _snapshot_state(state: "ActiveProjectState") -> dict[str, Any] | None:
     return {
         "drawing_document": doc.model_dump(mode="json"),
         "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
+        "document_text": state.document_text,
         "selected_page_index": int(state.selected_page_index),
         "selected_element_kind": str(state.selected_element_kind),
         "selected_element_id": str(state.selected_element_id),
@@ -98,6 +99,10 @@ def _restore_snapshot(state: "ActiveProjectState", snap: dict[str, Any]) -> None
     )
     state.selected_element_kind = str(snap.get("selected_element_kind", ""))
     state.selected_element_id = str(snap.get("selected_element_id", ""))
+    if "document_text" in snap:
+        state.document_text = str(snap["document_text"])
+    else:
+        state.document_text = "\f".join(pg.text_content for pg in doc.pages)
     state.trajectories = doc.to_document_trajectories()
     state.semantic_document = build_semantic_document(
         doc,
@@ -133,6 +138,7 @@ def _sync_state_after_edit(
     state.selected_page_index = min(max(0, page_index), max(0, len(doc.pages) - 1))
     state.selected_element_kind = kind
     state.selected_element_id = element_id
+    state.document_text = "\f".join(pg.text_content for pg in doc.pages)
     state.trajectories = doc.to_document_trajectories()
     state.semantic_document = build_semantic_document(
         doc,
@@ -716,18 +722,14 @@ def delete_element(
             p.page_index = i
         new_idx = min(page_index, len(doc.pages) - 1)
 
-    state.selected_page_index = new_idx
-    state.selected_element_kind = ""
-    state.selected_element_id = ""
-    state.trajectories = doc.to_document_trajectories()
-    state.dirty = True
-    state.mark_gcode_outdated(f"Deleted {kind} element '{element_id}'.")
-    warnings = _recompute_post_edit_warnings(state, new_idx, machine or state.active_machine)
-    return DocumentEditResult(
-        ok=True,
-        message=f"Deleted {kind} element '{element_id}'.",
-        warnings=warnings,
-        new_page_index=new_idx,
+    return _sync_state_after_edit(
+        state,
+        doc,
+        page_index=new_idx,
+        kind="",
+        element_id="",
+        reason=f"Deleted {kind} element '{element_id}'.",
+        machine=machine,
     )
 
 
@@ -1656,58 +1658,16 @@ def edit_text_block_content(
     synthesizer: HandwritingSynthesizer | None = None,
     machine: MachineProfile | None = None,
 ) -> DocumentEditResult:
-    """Update a single text block's text and resynthesize only that block at its current position."""
-    doc = ensure_drawing_document(state)
-    if doc is None or not (0 <= page_index < len(doc.pages)):
-        return DocumentEditResult(ok=False, message="No active document page to edit.")
-    pg = doc.pages[page_index]
-    idx = next((i for i, tb in enumerate(pg.text_blocks) if tb.id == block_id), -1)
-    if idx < 0:
-        return DocumentEditResult(ok=False, message=f"Text block '{block_id}' not found.")
+    """Update a single text block's text and resynthesize only that block while preserving formatting and anchors."""
+    from core.document.semantic_editor import edit_text_block_with_format
 
-    clean_text = new_text.strip()
-    if not clean_text:
-        return DocumentEditResult(ok=False, message="Text block content cannot be empty.")
-
-    tb = pg.text_blocks[idx]
-    _push_undo(state)
-
-    synth = synthesizer or HandwritingSynthesizer()
-    profile = state.active_profile or HandwritingProfile(name="Default Parametric Style")
-    cfg = SynthesisConfig.from_page_config(state.page_config, base=state.synthesis_config)
-    sub_cfg = cfg.model_copy(
-        update={
-            "margin_left_mm": max(pg.margin_left_mm, tb.bbox_mm.x0),
-            "margin_top_mm": max(pg.margin_top_mm, tb.bbox_mm.y0),
-            "first_baseline_mm": max(pg.margin_top_mm, tb.bbox_mm.y0) + cfg.writing_size_mm,
-            "draw_ruled_lines": False,
-        }
-    )
-    traj = synth.synthesize(clean_text, profile=profile, config=sub_cfg)
-    new_strokes = [s for p in traj.pages for s in p.strokes if not getattr(s, "is_diagram", False)]
-    if not new_strokes:
-        return DocumentEditResult(ok=False, message="Failed generating strokes for edited text.")
-
-    pg.text_blocks[idx] = tb.model_copy(
-        update={
-            "text": clean_text,
-            "bbox_mm": compute_strokes_bbox(new_strokes, fallback=tb.bbox_mm),
-            "strokes": new_strokes,
-        }
-    )
-    pg.sync_flat_strokes()
-    state.selected_page_index = page_index
-    state.selected_element_kind = "text"
-    state.selected_element_id = block_id
-    state.trajectories = doc.to_document_trajectories()
-    state.dirty = True
-    state.mark_gcode_outdated(f"Edited text block '{block_id}'.")
-    warnings = _recompute_post_edit_warnings(state, page_index, machine or state.active_machine)
-    return DocumentEditResult(
-        ok=True,
-        message=f"Updated text block '{block_id}'.",
-        warnings=warnings,
-        new_page_index=page_index,
+    return edit_text_block_with_format(
+        state,
+        page_index,
+        block_id,
+        new_text,
+        synthesizer=synthesizer,
+        machine=machine,
     )
 
 

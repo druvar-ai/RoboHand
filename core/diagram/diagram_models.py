@@ -328,6 +328,8 @@ class DrawingTextBlock(BaseModel):
     block_kind: TextBlockKind = "paragraph"
     text: str
     bbox_mm: BBox
+    anchor_x_mm: float | None = None
+    anchor_y_mm: float | None = None
     strokes: list[VectorStroke] = Field(default_factory=list)
     formatting: SemanticTextFormat = Field(default_factory=SemanticTextFormat)
     page_break_before: bool = False
@@ -342,7 +344,12 @@ class DrawingTextBlock(BaseModel):
             x1=self.bbox_mm.x1 + dx_mm,
             y1=self.bbox_mm.y1 + dy_mm,
         )
-        return self.model_copy(update={"strokes": new_strokes, "bbox_mm": new_bbox})
+        updates: dict[str, Any] = {"strokes": new_strokes, "bbox_mm": new_bbox}
+        if self.anchor_x_mm is not None:
+            updates["anchor_x_mm"] = self.anchor_x_mm + dx_mm
+        if self.anchor_y_mm is not None:
+            updates["anchor_y_mm"] = self.anchor_y_mm + dy_mm
+        return self.model_copy(update=updates)
 
     def recompute_bbox(self) -> BBox:
         return compute_strokes_bbox(self.strokes, fallback=self.bbox_mm)
@@ -647,15 +654,18 @@ class DrawingDocument(BaseModel):
                                 id=str(meta.get("id") or f"tb_p{pg.page_index}_{idx_b}"),
                                 text=str(meta.get("text", "")),
                                 bbox_mm=compute_strokes_bbox(b_strokes),
+                                anchor_x_mm=meta.get("anchor_x_mm"),
+                                anchor_y_mm=meta.get("anchor_y_mm"),
                                 strokes=b_strokes,
                             )
                         )
             elif hw_only:
+                tb_bbox = compute_strokes_bbox(hw_only)
                 text_blocks.append(
                     DrawingTextBlock(
                         id=f"tb_p{pg.page_index}_0",
                         text=pg.text_content,
-                        bbox_mm=compute_strokes_bbox(hw_only),
+                        bbox_mm=tb_bbox,
                         strokes=[s.model_copy(deep=True) for s in hw_only],
                     )
                 )
@@ -708,14 +718,17 @@ class DrawingDocument(BaseModel):
             offset = 0
             for tb in pg.text_blocks:
                 cnt = len(tb.strokes)
-                blocks_meta.append(
-                    {
-                        "id": tb.id,
-                        "text": tb.text,
-                        "start_idx": offset,
-                        "end_idx": offset + cnt,
-                    }
-                )
+                meta_entry: dict[str, Any] = {
+                    "id": tb.id,
+                    "text": tb.text,
+                    "start_idx": offset,
+                    "end_idx": offset + cnt,
+                }
+                if tb.anchor_x_mm is not None:
+                    meta_entry["anchor_x_mm"] = tb.anchor_x_mm
+                if tb.anchor_y_mm is not None:
+                    meta_entry["anchor_y_mm"] = tb.anchor_y_mm
+                blocks_meta.append(meta_entry)
                 offset += cnt
             traj_pages.append(
                 PageTrajectories(

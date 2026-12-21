@@ -675,6 +675,9 @@ def build_preflight_checklist(
         else ("G-code outdated after edit." if gcode_outdated else "G-code safety validation not passed.")
     )
 
+    from core.printer.homing_safety import evaluate_homing_safety
+
+    h_assess = evaluate_homing_safety(machine)
     items = [
         PreflightCheckItem(
             "printer",
@@ -752,6 +755,16 @@ def build_preflight_checklist(
             "G-code Z & collision validation passed",
             z_ok,
             z_err_detail,
+        ),
+        PreflightCheckItem(
+            "homing_safety",
+            "Safe XY homing clearance & limits verified",
+            h_assess.is_safe,
+            (
+                f"Safe ({h_assess.homing_command} at Z>={h_assess.z_lift_required_mm:.2f} mm; Z homing blocked over book)"
+                if h_assess.is_safe
+                else f"BLOCKED [{h_assess.reason_code}]: {'; '.join(h_assess.block_reasons)}"
+            ),
         ),
     ]
     return items

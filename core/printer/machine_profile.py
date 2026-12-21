@@ -32,7 +32,7 @@ class MachineProfile(BaseModel):
 
     name: str = Field(min_length=1, max_length=120)
     model_name: str = "Anycubic Kobra 2 Neo"
-    profile_version: str = "2.1"
+    profile_version: str = "2.3"
     firmware_flavor: Literal["Marlin", "Klipper-Compatible"] = "Marlin"
     is_calibrated: bool = False
     calibration_warning: str = (
@@ -56,6 +56,11 @@ class MachineProfile(BaseModel):
     plate_y_mm: float = Field(default=230.0, gt=20.0, le=1000.0)
     plate_origin_x_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
     plate_origin_y_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
+    home_x_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
+    home_y_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
+    home_offset_x_mm: float = Field(default=0.0, ge=-100.0, le=100.0)
+    home_offset_y_mm: float = Field(default=0.0, ge=-100.0, le=100.0)
+    home_coordinate_reference_confirmed: bool = True
     paper_start_x_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
     paper_start_y_mm: float = Field(default=0.0, ge=-100.0, le=500.0)
     calibrated_travel_x_mm: float | None = Field(default=None, gt=10.0, le=1000.0)
@@ -80,7 +85,7 @@ class MachineProfile(BaseModel):
     # Multi-pass notebook repositioning & safe pause settings
     pause_firmware_verified: bool = False
     pause_command: Literal["SEPARATE_FILES", "M0", "M25"] = "SEPARATE_FILES"
-    pause_settling_delay_s: float = Field(default=2.0, ge=0.0, le=30.0)
+    pause_settling_delay_s: float = Field(default=3.0, ge=0.0, le=30.0)
     multipass_overlap_mm: float = Field(default=6.0, ge=0.0, le=40.0)
     repositioning_offset_y_mm: float = Field(default=0.0, ge=-100.0, le=100.0)
     top_edge_alignment_y_mm: float = Field(default=0.0, ge=-50.0, le=50.0)
@@ -103,12 +108,12 @@ class MachineProfile(BaseModel):
     paper_surface: PaperSurfaceCalibration = Field(default_factory=PaperSurfaceCalibration)
 
     # Speeds (mm/min for G-code F parameter) and acceleration limits (mm/s^2)
-    writing_speed_mm_min: float = Field(default=1500.0, gt=60.0, le=12000.0)
-    travel_speed_mm_min: float = Field(default=3600.0, gt=60.0, le=18000.0)
-    z_speed_mm_min: float = Field(default=600.0, gt=30.0, le=3000.0)
+    writing_speed_mm_min: float = Field(default=3000.0, gt=60.0, le=12000.0)
+    travel_speed_mm_min: float = Field(default=7200.0, gt=60.0, le=18000.0)
+    z_speed_mm_min: float = Field(default=1200.0, gt=30.0, le=3000.0)
     max_xy_speed_mm_min: float = Field(default=9000.0, gt=100.0, le=24000.0)
     max_z_speed_mm_min: float = Field(default=1800.0, gt=60.0, le=6000.0)
-    max_accel_xy_mm_s2: float = Field(default=1500.0, gt=50.0, le=10000.0)
+    max_accel_xy_mm_s2: float = Field(default=1800.0, gt=50.0, le=10000.0)
     max_accel_z_mm_s2: float = Field(default=200.0, gt=10.0, le=2000.0)
 
     # Configurable start/end G-code (XYZ only: NO heating M104/M109/M140/M190, NO auto-probe G29, NO extrusion E)
@@ -116,14 +121,15 @@ class MachineProfile(BaseModel):
         default_factory=lambda: [
             "G21 ; Set units to millimeters",
             "G90 ; Absolute positioning",
-            "G0 Z15.000 F600 ; Lift to safe Z travel height before XY rapid",
+            "G0 Z15.000 F1200 ; Lift to safe Z travel height before XY rapid",
         ]
     )
     end_gcode_lines: list[str] = Field(
         default_factory=lambda: [
-            "G0 Z15.000 F600 ; Raise pen to safe Z",
-            "G0 X10.000 Y200.000 F3000 ; Park carriage safely",
-            "M400 ; Wait for buffered moves to complete",
+            "G0 Z15.000 F1200 ; Raise pen to safe Z",
+            "M400 ; Wait for buffered moves to complete before homing",
+            "G28 X Y ; Return XY carriage to actual home position safely (Z untouched)",
+            "M400 ; Wait for homing to complete",
         ]
     )
 
@@ -271,6 +277,23 @@ class MachineProfile(BaseModel):
         """Compute effective safe rapid travel Z height clearing paper, notebook, and clips."""
         return max(self.safe_z_mm, self.resolve_z_profile(book_thickness_mm).safe_travel_z_mm)
 
+    def expected_home_xy(self) -> tuple[float, float]:
+        """Return confirmed machine carriage (X, Y) coordinates after XY homing, including home offsets."""
+        if not self.home_coordinate_reference_confirmed:
+            raise MachineConfigError(
+                "Machine home coordinate reference is unconfirmed; cannot assume (0, 0) home coordinates."
+            )
+        hx = float(self.home_x_mm) + float(self.home_offset_x_mm)
+        hy = float(self.home_y_mm) + float(self.home_offset_y_mm)
+        if not (math.isfinite(hx) and math.isfinite(hy)):
+            raise MachineConfigError("Configured machine home coordinates contain non-finite values.")
+        if hx < 0.0 or hx > self.bed_width_mm or hy < 0.0 or hy > self.bed_depth_mm:
+            raise MachineConfigError(
+                f"Configured home XY ({hx:.2f}, {hy:.2f}) falls outside bed limits "
+                f"[0..{self.bed_width_mm:.1f}, 0..{self.bed_depth_mm:.1f}]."
+            )
+        return (round(hx, 3), round(hy, 3))
+
     def startup_sequence_for_job(
         self,
         *,
@@ -321,21 +344,56 @@ class MachineProfile(BaseModel):
         decimal_places: int = 3,
         book_thickness_mm: float | None = None,
     ) -> list[str]:
-        """Return safe shutdown G-code: lift pen to safe Z, park cleanly, NO heating commands, preserve ref."""
+        """Return safe shutdown G-code: lift pen to safe Z, run genuine XY homing only when verified safe."""
+        from core.printer.homing_safety import evaluate_homing_safety
+
         dp = decimal_places
         z_safe = self.effective_safe_z(book_thickness_mm=book_thickness_mm)
-        ux0, _, _, uy1 = self.effective_usable_bounds()
         lines = [
             f"G0 Z{z_safe:.{dp}f} F{self.z_speed_mm_min:.0f} ; Lift pen to safe travel Z height",
-            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{min(3000.0, self.travel_speed_mm_min):.0f} ; Move carriage to safe park position",
-            "M400 ; Wait for buffered moves to complete",
+            "M400 ; Wait for buffered moves to complete before homing",
         ]
+        assess = evaluate_homing_safety(
+            self,
+            book_thickness_mm=book_thickness_mm,
+            z_lift_mm=z_safe,
+        )
+        if assess.is_safe:
+            lines.append("G28 X Y ; Return XY carriage to actual home position safely (Z untouched)")
+            lines.append("M400 ; Wait for homing to complete")
+        else:
+            lines.append(
+                f"; SAFETY HOLD: Automatic XY homing skipped ({assess.reason_code}) — {'; '.join(assess.block_reasons)}"
+            )
+            lines.append("; Inspect physical carriage/book clearance manually before moving XY.")
         has_book = book_thickness_mm is not None and book_thickness_mm > 1.0
         if not self.preserve_coordinate_reference_on_end and not self.paper_surface.is_raised_surface_active() and not has_book:
             lines.append("M84 ; Disable stepper motors (re-verify coordinate reference next run)")
         else:
             lines.append("; Steppers held / coordinate reference preserved (no heaters, no Z homing during shutdown)")
         return lines
+
+    def with_upgraded_speed_defaults(self) -> "MachineProfile":
+        """Upgrade uncustomized legacy v<2.3 speed/dwell defaults while preserving calibration intact."""
+        ver_parts = []
+        for part in str(self.profile_version or "0").split("."):
+            digits = "".join(ch for ch in part if ch.isdigit())
+            ver_parts.append(int(digits) if digits else 0)
+        ver_tuple = tuple((ver_parts + [0, 0])[:2])
+        if ver_tuple >= (2, 3):
+            return self
+        updates: dict[str, object] = {"profile_version": "2.3"}
+        if abs(self.writing_speed_mm_min - 1500.0) < 1e-6:
+            updates["writing_speed_mm_min"] = 3000.0
+        if abs(self.travel_speed_mm_min - 3600.0) < 1e-6:
+            updates["travel_speed_mm_min"] = 7200.0
+        if abs(self.z_speed_mm_min - 600.0) < 1e-6:
+            updates["z_speed_mm_min"] = 1200.0
+        if abs(self.max_accel_xy_mm_s2 - 1500.0) < 1e-6:
+            updates["max_accel_xy_mm_s2"] = 1800.0
+        if abs(self.pause_settling_delay_s - 2.0) < 1e-6:
+            updates["pause_settling_delay_s"] = 3.0
+        return self.model_copy(update=updates)
 
     def effective_usable_bounds(self) -> tuple[float, float, float, float]:
         """Compute effective usable printer writing bounds (x0, y0, x1, y1) in bed mm coordinates.

@@ -14,6 +14,7 @@ from core.geometry.transforms import (
     ZCompensationProfile,
     paper_to_machine_point,
 )
+from core.printer.homing_safety import evaluate_homing_safety
 from core.printer.machine_profile import MachineProfile
 from core.printer.multipass import build_multipass_plan
 
@@ -59,7 +60,109 @@ class GCodeGenerator:
         return profiles
 
     @staticmethod
+    def _first_stroke_machine_xy(
+        page: PageTrajectories,
+        machine: MachineProfile,
+        cfg: GCodeGenerationConfig,
+        *,
+        origin_x_mm: float | None = None,
+        origin_y_mm: float | None = None,
+    ) -> tuple[float, float] | None:
+        ox_eff = (machine.origin_x_mm + machine.paper_start_x_mm) if origin_x_mm is None else origin_x_mm
+        oy_eff = (machine.origin_y_mm + machine.paper_start_y_mm) if origin_y_mm is None else origin_y_mm
+        for stroke in page.strokes:
+            if len(stroke.points) >= 2:
+                mpt = paper_to_machine_point(
+                    stroke.points[0].x,
+                    stroke.points[0].y,
+                    paper_width_mm=page.width_mm,
+                    paper_height_mm=page.height_mm,
+                    origin_x_mm=ox_eff,
+                    origin_y_mm=oy_eff,
+                    pen_offset_x_mm=machine.pen_offset_x_mm,
+                    pen_offset_y_mm=machine.pen_offset_y_mm,
+                    orientation=cfg.orientation,
+                )
+                return (mpt.x, mpt.y)
+        return None
+
+    @staticmethod
+    def _build_transition_sequence(
+        *,
+        label: str,
+        completed_label: str,
+        next_label: str,
+        z_safe_lift: float,
+        next_z_safe: float,
+        next_surface_z: float,
+        machine: MachineProfile,
+        travel_f: float,
+        z_f: float,
+        dp: int,
+        wait_s: float = 3.0,
+        allow_manual_pause_cmd: bool = True,
+        extra_notes: list[str] | None = None,
+        next_book_mm: float | None = None,
+        next_start_xy: tuple[float, float] | None = None,
+    ) -> list[str]:
+        max_safe = max(z_safe_lift, next_z_safe)
+        assess = evaluate_homing_safety(
+            machine,
+            book_thickness_mm=next_book_mm,
+            z_lift_mm=max_safe,
+            next_target_xy=None,
+        )
+        if not assess.is_safe:
+            raise GCodeGenerationError(
+                f"Cannot safely home XY between {completed_label} and {next_label} "
+                f"[{assess.reason_code}]: {'; '.join(assess.block_reasons)} "
+                f"Decision required: {assess.required_user_decision}"
+            )
+        if next_start_xy is not None:
+            coord_assess = evaluate_homing_safety(
+                machine,
+                book_thickness_mm=next_book_mm,
+                z_lift_mm=max_safe,
+                next_target_xy=next_start_xy,
+            )
+            if not coord_assess.is_safe and machine.paper_surface.is_calibrated:
+                raise GCodeGenerationError(
+                    f"Post-homing coordinate check failed between {completed_label} and {next_label} "
+                    f"[{coord_assess.reason_code}]: {'; '.join(coord_assess.block_reasons)} "
+                    f"Decision required: {coord_assess.required_user_decision}"
+                )
+        wait_ms = max(0, int(round(wait_s * 1000.0)))
+        lines = [
+            f"G0 Z{z_safe_lift:.{dp}f} F{z_f:.0f} ; Step 2: Lift pen off paper after {completed_label}",
+            "M400 ; Wait for pen lift before homing",
+            f"{assess.homing_command} ; Step 3: Return to actual XY home after {completed_label} (calibrated Z preserved)",
+            "M400 ; Wait for homing to complete before waiting",
+            f"; {label}: {completed_label} complete -> {next_label} (expected surface Z={next_surface_z:.2f} mm).",
+            f"M117 Next: {next_label} ({wait_s:.0f}s wait)",
+            f"G4 P{wait_ms} ; Step 4: Wait {wait_s:.1f}s before {next_label} (adjust book/page now)",
+        ]
+        if extra_notes:
+            lines.extend(extra_notes)
+        if (
+            allow_manual_pause_cmd
+            and machine.pause_firmware_verified
+            and machine.pause_command in {"M0", "M25"}
+        ):
+            lines.append(
+                f"{machine.pause_command} ; Optional verified firmware pause before {next_label}"
+            )
+        lines.extend(
+            [
+                "G21 ; Re-assert millimeter units",
+                "G90 ; Re-assert absolute positioning (coordinates preserved; NO G92/G28 Z/M84)",
+                f"G0 Z{max_safe:.{dp}f} F{z_f:.0f} ; Maintain safe Z travel clearance before {next_label}",
+            ]
+        )
+        return lines
+
+    @classmethod
     def _build_page_pause_commands(
+        cls,
         *,
         completed_page_num: int,
         next_page_num: int,
@@ -70,39 +173,26 @@ class GCodeGenerator:
         travel_f: float,
         z_f: float,
         dp: int,
+        wait_s: float = 3.0,
+        next_book_mm: float | None = None,
+        next_start_xy: tuple[float, float] | None = None,
     ) -> list[str]:
-        ux0, _, _, uy1 = machine.effective_usable_bounds()
-        park_f = min(3000.0, travel_f)
-        lines = [
-            f"G0 Z{z_safe_park:.{dp}f} F{z_f:.0f} ; Lift pen to safe Z after Page {completed_page_num}",
-            f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{park_f:.0f} ; Move carriage to safe park position for page turn",
-            "M400 ; Wait for buffered moves to complete before pausing",
-            (
-                f"; PAGE TURN CHECKPOINT: Page {completed_page_num} complete. "
-                f"Turn to Page {next_page_num} (expected surface Z={next_surface_z:.2f} mm), verify alignment, then resume."
-            ),
-            f"M117 Turn to Page {next_page_num} & Resume",
-        ]
-        if machine.pause_command in {"M0", "M25"}:
-            lines.append(
-                f"{machine.pause_command} ; Pause for page turn to Page {next_page_num} (coordinates preserved)"
-            )
-        else:
-            dwell_ms = max(0, int(round(machine.pause_settling_delay_s * 1000.0)))
-            lines.append(
-                f"G4 P{dwell_ms} ; Settling pause ({machine.pause_settling_delay_s:.1f}s) — SEPARATE_FILES mode active"
-            )
-            lines.append(
-                "; NOTE: SEPARATE_FILES mode selected; run standalone per-page files or verify M25/M0 before single-file execution"
-            )
-        lines.extend(
-            [
-                "G21 ; Re-assert millimeter units on resume",
-                "G90 ; Re-assert absolute positioning on resume (no G92 / G28 / M84)",
-                f"G0 Z{max(z_safe_park, next_z_safe):.{dp}f} F{z_f:.0f} ; Maintain safe travel Z before Page {next_page_num}",
-            ]
+        return cls._build_transition_sequence(
+            label="PAGE TURN CHECKPOINT",
+            completed_label=f"Page {completed_page_num}",
+            next_label=f"Page {next_page_num}",
+            z_safe_lift=z_safe_park,
+            next_z_safe=next_z_safe,
+            next_surface_z=next_surface_z,
+            machine=machine,
+            travel_f=travel_f,
+            z_f=z_f,
+            dp=dp,
+            wait_s=wait_s,
+            allow_manual_pause_cmd=True,
+            next_book_mm=next_book_mm,
+            next_start_xy=next_start_xy,
         )
-        return lines
 
     def generate(
         self,
@@ -176,8 +266,10 @@ class GCodeGenerator:
         ]
 
         if cfg.emit_accel_limits:
+            write_accel = min(machine.max_accel_xy_mm_s2, 1500.0)
+            travel_accel = min(machine.max_accel_xy_mm_s2, 2200.0)
             combined_lines.append(
-                f"M204 P{machine.max_accel_xy_mm_s2:.0f} T{machine.max_accel_xy_mm_s2:.0f} ; Plotting accel limits"
+                f"M204 P{write_accel:.0f} T{travel_accel:.0f} ; Plotting and travel acceleration limits"
             )
 
         combined_lines.extend(startup_lines)
@@ -199,10 +291,9 @@ class GCodeGenerator:
 
         if mp_plan is not None and mp_plan.requires_multipass:
             warnings.extend(mp_plan.warnings)
-            if not machine.pause_firmware_verified or machine.pause_command == "SEPARATE_FILES":
+            if machine.paper_surface.xy_homing_obstructed:
                 warnings.append(
-                    "Firmware pause command unverified or SEPARATE_FILES selected: export separate per-pass G-code files "
-                    "and manually reposition notebook between Pass 1 and Pass 2."
+                    "XY homing is marked obstructed on this machine profile; transitions fall back to safe park position."
                 )
 
             passes_by_page: dict[int, list] = {}
@@ -227,6 +318,7 @@ class GCodeGenerator:
                         if pp.total_passes_on_page > 1
                         else (machine.origin_y_mm + machine.paper_start_y_mm)
                     )
+                    is_after_transition = (p_idx > 0) or (idx > 0 and cfg.include_page_pause)
                     pass_body, p_w, p_t, p_l, p_z = self._build_page_commands(
                         page=pp.local_page,
                         machine=machine,
@@ -241,6 +333,8 @@ class GCodeGenerator:
                         dp=dp,
                         origin_x_mm=origin_x,
                         origin_y_mm=origin_y,
+                        start_with_positioning_dot=is_after_transition,
+                        start_from_home=is_after_transition,
                     )
                     total_writing_mm += p_w
                     total_travel_mm += p_t
@@ -272,31 +366,44 @@ class GCodeGenerator:
 
                     if p_idx < len(page_passes) - 1:
                         pause_count += 1
-                        dwell_ms = max(0, int(round(machine.pause_settling_delay_s * 1000.0)))
-                        page_combined_body.extend(
-                            [
-                                f"G0 Z{p_safe:.{dp}f} F{z_f:.0f} ; Safe Z lift before notebook repositioning",
-                                f"G0 X{ux0:.{dp}f} Y{uy1:.{dp}f} F{travel_f:.0f} ; Safe park position for repositioning",
-                                "M400 ; Wait for motion queue clear",
-                                "; REPOSITION CHECKPOINT: Y-axis writing region completed. Reposition your notebook.",
-                                f"G4 P{dwell_ms} ; Pause {machine.pause_settling_delay_s:.1f}s at Y-axis boundary before manual repositioning",
-                                "; 1. Move notebook upward  2. Align lower plate & lower notebook edges  3. Secure  4. Verify alignment marks  5. Confirm Resume",
-                                "M117 Reposition notebook & confirm Resume",
-                            ]
+                        nxt_pp = page_passes[p_idx + 1]
+                        nxt_ox = (
+                            nxt_pp.local_origin_x_mm
+                            if nxt_pp.total_passes_on_page > 1
+                            else (machine.origin_x_mm + machine.paper_start_x_mm)
                         )
-                        if machine.pause_firmware_verified and machine.pause_command in {"M0", "M25"}:
-                            page_combined_body.append(
-                                f"{machine.pause_command} ; Wait for user resume after notebook repositioning (no auto-resume)"
-                            )
-                        else:
-                            page_combined_body.append(
-                                "; SEPARATE_FILES MODE: Operator runs standalone pass files after repositioning (manual resume required)"
-                            )
+                        nxt_oy = (
+                            nxt_pp.local_origin_y_mm
+                            if nxt_pp.total_passes_on_page > 1
+                            else (machine.origin_y_mm + machine.paper_start_y_mm)
+                        )
+                        nxt_xy = self._first_stroke_machine_xy(
+                            nxt_pp.local_page,
+                            machine,
+                            cfg,
+                            origin_x_mm=nxt_ox,
+                            origin_y_mm=nxt_oy,
+                        )
                         page_combined_body.extend(
-                            [
-                                "G21 ; Re-assert millimeter units after repositioning",
-                                "G90 ; Re-assert absolute positioning after repositioning",
-                            ]
+                            self._build_transition_sequence(
+                                label="REPOSITION CHECKPOINT",
+                                completed_label=f"Page {idx + 1} Section {p_idx + 1}",
+                                next_label=f"Page {idx + 1} Section {p_idx + 2}",
+                                z_safe_lift=p_safe,
+                                next_z_safe=p_safe,
+                                next_surface_z=zp.surface_z_mm,
+                                machine=machine,
+                                travel_f=travel_f,
+                                z_f=z_f,
+                                dp=dp,
+                                wait_s=cfg.transition_wait_s,
+                                allow_manual_pause_cmd=True,
+                                extra_notes=[
+                                    "; Y-axis writing section completed; printer homed XY for 3.0s adjustment window."
+                                ],
+                                next_book_mm=zp.book_thickness_mm,
+                                next_start_xy=nxt_xy,
+                            )
                         )
 
                 standalone_page = [
@@ -316,6 +423,28 @@ class GCodeGenerator:
                 if idx < len(trajectories.pages) - 1 and cfg.include_page_pause:
                     pause_count += 1
                     next_zp = z_profiles[idx + 1]
+                    next_page_passes = passes_by_page.get(idx + 1, [])
+                    if next_page_passes:
+                        np0 = next_page_passes[0]
+                        nox = (
+                            np0.local_origin_x_mm
+                            if np0.total_passes_on_page > 1
+                            else (machine.origin_x_mm + machine.paper_start_x_mm)
+                        )
+                        noy = (
+                            np0.local_origin_y_mm
+                            if np0.total_passes_on_page > 1
+                            else (machine.origin_y_mm + machine.paper_start_y_mm)
+                        )
+                        nxt_pg_xy = self._first_stroke_machine_xy(
+                            np0.local_page,
+                            machine,
+                            cfg,
+                            origin_x_mm=nox,
+                            origin_y_mm=noy,
+                        )
+                    else:
+                        nxt_pg_xy = None
                     combined_lines.extend(
                         self._build_page_pause_commands(
                             completed_page_num=idx + 1,
@@ -327,6 +456,9 @@ class GCodeGenerator:
                             travel_f=travel_f,
                             z_f=z_f,
                             dp=dp,
+                            wait_s=cfg.transition_wait_s,
+                            next_book_mm=next_zp.book_thickness_mm,
+                            next_start_xy=nxt_pg_xy,
                         )
                     )
         else:
@@ -344,6 +476,7 @@ class GCodeGenerator:
                 p_start = machine.startup_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
                 p_end = machine.end_sequence_for_job(decimal_places=dp, book_thickness_mm=zp.book_thickness_mm)
 
+                is_after_transition = idx > 0 and cfg.include_page_pause
                 page_body, p_write_mm, p_travel_mm, p_lifts, p_z_mm = self._build_page_commands(
                     page=page,
                     machine=machine,
@@ -356,6 +489,8 @@ class GCodeGenerator:
                     travel_f=travel_f,
                     z_f=z_f,
                     dp=dp,
+                    start_with_positioning_dot=is_after_transition,
+                    start_from_home=is_after_transition,
                 )
                 total_writing_mm += p_write_mm
                 total_travel_mm += p_travel_mm
@@ -382,6 +517,7 @@ class GCodeGenerator:
                 if idx < len(trajectories.pages) - 1 and cfg.include_page_pause:
                     pause_count += 1
                     next_zp = z_profiles[idx + 1]
+                    nxt_pg_xy = self._first_stroke_machine_xy(trajectories.pages[idx + 1], machine, cfg)
                     combined_lines.extend(
                         self._build_page_pause_commands(
                             completed_page_num=idx + 1,
@@ -393,26 +529,27 @@ class GCodeGenerator:
                             travel_f=travel_f,
                             z_f=z_f,
                             dp=dp,
+                            wait_s=cfg.transition_wait_s,
+                            next_book_mm=next_zp.book_thickness_mm,
+                            next_start_xy=nxt_pg_xy,
                         )
                     )
 
-        if len(trajectories.pages) > 1 and cfg.include_page_pause and not machine.pause_firmware_verified:
-            if machine.pause_command in {"M0", "M25"}:
-                warnings.append(
-                    f"Multi-page pause command '{machine.pause_command}' has not been physically verified on "
-                    "Anycubic Kobra 2 Neo. Run a short pause/resume verification test or export per-page files."
-                )
-            else:
-                warnings.append(
-                    "Multi-page document in SEPARATE_FILES pause mode: export per-page G-code files so you can "
-                    "turn the page safely between files without relying on unverified M0/M25."
-                )
+        if len(trajectories.pages) > 1 and cfg.include_page_pause and machine.paper_surface.xy_homing_obstructed:
+            warnings.append(
+                "XY homing is marked obstructed on this machine profile; page transition homing is blocked until cleared."
+            )
 
         combined_lines.extend(end_lines)
         combined_text = "\n".join(combined_lines) + "\n"
 
         min_book_mm = min(zp.book_thickness_mm for zp in z_profiles)
-        report = self._validator.validate(combined_text, machine, book_thickness_mm=min_book_mm)
+        distinct_thicknesses = {round(zp.book_thickness_mm, 3) for zp in z_profiles}
+        report = self._validator.validate(
+            combined_text,
+            machine,
+            book_thickness_mm=None if len(distinct_thicknesses) > 1 else min_book_mm,
+        )
         for p_idx, p_code in enumerate(per_page_gcode):
             p_rep = self._validator.validate(p_code, machine, book_thickness_mm=z_profiles[p_idx].book_thickness_mm)
             if not p_rep.is_valid:
@@ -433,7 +570,8 @@ class GCodeGenerator:
         xy_write_s = total_writing_mm / (write_f / 60.0)
         xy_travel_s = total_travel_mm / (travel_f / 60.0)
         z_s = total_z_travel_mm / (z_f / 60.0)
-        est_duration_s = round((xy_write_s + xy_travel_s + z_s) * 1.15, 1)
+        transition_overhead_s = pause_count * (cfg.transition_wait_s + 3.0)
+        est_duration_s = round((xy_write_s + xy_travel_s + z_s) * 1.15 + transition_overhead_s, 1)
 
         logger.info(
             "Generated G-code: pages=%d, passes=%d, pauses=%d, pause_cmd=%s, book_mm=%.2f, valid=%s, write_mm=%.1f",
@@ -490,6 +628,8 @@ class GCodeGenerator:
         dp: int,
         origin_x_mm: float | None = None,
         origin_y_mm: float | None = None,
+        start_with_positioning_dot: bool = False,
+        start_from_home: bool = False,
     ) -> tuple[list[str], float, float, int, float]:
         ox_eff = (machine.origin_x_mm + machine.paper_start_x_mm) if origin_x_mm is None else origin_x_mm
         oy_eff = (machine.origin_y_mm + machine.paper_start_y_mm) if origin_y_mm is None else origin_y_mm
@@ -500,7 +640,11 @@ class GCodeGenerator:
         travel_len = 0.0
         pen_lifts = 0
         z_travel = 0.0
-        last_xy = Point2D(x=ox_eff, y=oy_eff)
+        if start_from_home:
+            hx, hy = machine.expected_home_xy()
+            last_xy = Point2D(x=hx, y=hy)
+        else:
+            last_xy = Point2D(x=ox_eff, y=oy_eff)
         ps = machine.paper_surface
         first_stroke = True
 
@@ -557,19 +701,38 @@ class GCodeGenerator:
             if first_stroke:
                 cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
                 z_travel += abs(z_safe - z_up)
+                if start_with_positioning_dot:
+                    cmds.append(
+                        f"G1 Z{z_down:.{dp}f} F{z_f:.0f} ; Step 6: Brief pen-down positioning dot at starting XY"
+                    )
+                    cmds.append("G4 P40 ; Brief dwell (40ms) for tiny positioning indication")
+                    cmds.append(
+                        f"G0 Z{z_up:.{dp}f} F{z_f:.0f} ; Step 7: Lift pen after positioning indication"
+                    )
+                    z_travel += 2.0 * abs(z_up - z_down)
+                    pen_lifts += 1
+                down_comment = " ; Step 8: Lower pen once more to start handwriting" if start_with_positioning_dot else ""
                 first_stroke = False
+            else:
+                down_comment = ""
 
             # Lower pen to paper
-            cmds.append(f"G1 Z{z_down:.{dp}f} F{z_f:.0f}")
+            cmds.append(f"G1 Z{z_down:.{dp}f} F{z_f:.0f}{down_comment}")
             z_travel += abs(z_up - z_down)
 
             prev = start_pt
-            for pt in mapped_pts[1:]:
+            emitted_write_f = False
+            for idx_out, pt in enumerate(mapped_pts[1:], start=1):
                 seg_len = prev.distance_to(pt)
-                if seg_len < cfg.min_segment_length_mm and pt is not mapped_pts[-1]:
+                is_last = idx_out == len(mapped_pts) - 1
+                if seg_len < cfg.min_segment_length_mm and not is_last:
                     continue
                 if math.isfinite(pt.x) and math.isfinite(pt.y):
-                    cmds.append(f"G1 X{pt.x:.{dp}f} Y{pt.y:.{dp}f} F{write_f:.0f}")
+                    if not emitted_write_f:
+                        cmds.append(f"G1 X{pt.x:.{dp}f} Y{pt.y:.{dp}f} F{write_f:.0f}")
+                        emitted_write_f = True
+                    else:
+                        cmds.append(f"G1 X{pt.x:.{dp}f} Y{pt.y:.{dp}f}")
                     writing_len += seg_len
                     prev = pt
 

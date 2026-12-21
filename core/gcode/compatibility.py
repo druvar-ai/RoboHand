@@ -425,12 +425,12 @@ def evaluate_gcode_compatibility(
         eff_nozzle_clr = ps.nozzle_clearance_over_paper_at_pen_down_mm()
 
     pause_compat = (
-        f"Verified firmware pause ({machine.pause_command})"
+        f"Verified firmware pause ({machine.pause_command}) + automatic XY homing & 3s dwell"
         if (machine.pause_firmware_verified and machine.pause_command in {"M0", "M25"})
         else (
-            f"Unverified pause command ({machine.pause_command}) — verify on physical Anycubic Kobra 2 Neo"
+            f"Automatic safe XY homing + 3s dwell (G4 P3000) in single combined file; manual pause {machine.pause_command} optional"
             if machine.pause_command in {"M0", "M25"}
-            else "Separate per-page/pass files (SEPARATE_FILES; no unverified M0/M25 pause)"
+            else "Automatic safe XY homing + 3s dwell (G4 P3000) in single combined G-code file (no M0/M25 wait required)"
         )
     )
     hw_ready = (len(block_reasons) == 0) and (export_target == "native_plotter")

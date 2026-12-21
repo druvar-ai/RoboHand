@@ -37,6 +37,7 @@ from core.document.editor_session import (
     _page_printable_bounds,
     _push_undo,
     _sync_state_after_edit,
+    delete_element,
     ensure_drawing_document,
 )
 from core.geometry.curves import clean_stroke
@@ -108,9 +109,16 @@ def edit_text_block_with_format(
 
     clean_text = new_text.strip("\r\n")
     if not clean_text.strip():
-        return DocumentEditResult(ok=False, message="Text block content cannot be empty.")
+        return delete_element(state, page_index, "text", block_id, machine=machine)
 
     orig_tb = pg.text_blocks[idx]
+    if clean_text == orig_tb.text and formatting is None and block_kind is None:
+        return DocumentEditResult(
+            ok=True,
+            message="No text changes to apply.",
+            new_page_index=page_index,
+        )
+
     target_kind: TextBlockKind = block_kind or orig_tb.block_kind
     target_fmt = (formatting or orig_tb.formatting).model_copy(
         update={"style_profile_id": state.active_profile_id}
@@ -118,8 +126,19 @@ def edit_text_block_with_format(
 
     synth = synthesizer or HandwritingSynthesizer()
     profile, cfg = _active_profile_and_cfg(state)
-    ox = max(pg.margin_left_mm, orig_tb.bbox_mm.x0)
-    oy = max(pg.margin_top_mm, orig_tb.bbox_mm.y0)
+    ox = (
+        orig_tb.anchor_x_mm
+        if orig_tb.anchor_x_mm is not None
+        else max(pg.margin_left_mm, orig_tb.bbox_mm.x0)
+    )
+    if orig_tb.anchor_y_mm is not None:
+        oy = orig_tb.anchor_y_mm
+    elif cfg.paper_type == "ruled" and pg.ruled_baselines_mm:
+        approx_base = orig_tb.bbox_mm.y0 + cfg.writing_size_mm * 0.65
+        target_ry = min(pg.ruled_baselines_mm, key=lambda ry: abs(ry - approx_base))
+        oy = max(pg.margin_top_mm, target_ry - cfg.writing_size_mm * 0.65)
+    else:
+        oy = max(pg.margin_top_mm, orig_tb.bbox_mm.y0 - cfg.writing_size_mm * 0.25)
     avail_w = _usable_block_width(pg, ox)
 
     try:
@@ -146,6 +165,8 @@ def edit_text_block_with_format(
             "text": clean_text,
             "block_kind": target_kind,
             "formatting": target_fmt,
+            "anchor_x_mm": ox,
+            "anchor_y_mm": oy,
             "strokes": strokes,
             "bbox_mm": bbox,
         }
@@ -261,13 +282,23 @@ def split_text_block(
         return DocumentEditResult(ok=False, message=f"Failed to split paragraph: {exc}")
 
     _push_undo(state)
-    tb_left = orig.model_copy(update={"text": left_txt, "strokes": s_left, "bbox_mm": b_left})
+    tb_left = orig.model_copy(
+        update={
+            "text": left_txt,
+            "anchor_x_mm": ox,
+            "anchor_y_mm": oy,
+            "strokes": s_left,
+            "bbox_mm": b_left,
+        }
+    )
     new_id = f"tb_{uuid.uuid4().hex[:10]}"
     tb_right = DrawingTextBlock(
         id=new_id,
         block_kind=orig.block_kind,
         text=right_txt,
         bbox_mm=b_right,
+        anchor_x_mm=ox,
+        anchor_y_mm=ry2,
         strokes=s_right,
         formatting=orig.formatting.model_copy(),
         column_index=orig.column_index,
@@ -335,7 +366,15 @@ def merge_text_blocks(
         return DocumentEditResult(ok=False, message=f"Merge synthesis failed; original blocks preserved: {exc}")
 
     _push_undo(state)
-    merged_tb = tb_a.model_copy(update={"text": merged_text, "strokes": strokes, "bbox_mm": bbox})
+    merged_tb = tb_a.model_copy(
+        update={
+            "text": merged_text,
+            "anchor_x_mm": ox,
+            "anchor_y_mm": oy,
+            "strokes": strokes,
+            "bbox_mm": bbox,
+        }
+    )
     pg.text_blocks[lo] = merged_tb
     pg.text_blocks.pop(hi)
     pg.sync_flat_strokes()
@@ -426,6 +465,8 @@ def insert_new_text_block(
         block_kind=block_kind,
         text=text.strip(),
         bbox_mm=temp_box,
+        anchor_x_mm=ox,
+        anchor_y_mm=y_min,
         strokes=temp_strokes,
         formatting=fmt,
     ).translated(place_x - temp_box.x0, place_y - temp_box.y0)

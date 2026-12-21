@@ -9,6 +9,7 @@ import re
 from core.exceptions import MachineConfigError
 from core.gcode.models import ValidationIssue, ValidationReport
 from core.geometry.transforms import paper_footprint_nozzle_bounds
+from core.printer.homing_safety import evaluate_homing_safety
 from core.printer.machine_profile import MachineProfile
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,10 @@ logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"^([A-Z])([+-]?(?:\d+(?:\.\d*)?|\.\d+))$")
 _BOOK_THICKNESS_HEADER_RE = re.compile(
     r"^;\s*Book Thickness\s*\(mm\)\s*:\s*([+-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_PAGE_BOOK_COMMENT_RE = re.compile(
+    r"^;\s*---\s*BEGIN PAGE\s+\d+\s*\(Book=([+-]?\d+(?:\.\d+)?)\s*mm",
     re.IGNORECASE,
 )
 
@@ -45,6 +50,65 @@ FORBIDDEN_COMMANDS = {
 
 class GCodeValidator:
     """Validates generated or user-supplied plotting G-code against machine safety limits."""
+
+    @staticmethod
+    def _resolve_surface_limits(
+        machine: MachineProfile,
+        eff_book_mm: float | None,
+    ) -> tuple[bool, bool, object, float, float, float, float, ValidationIssue | None]:
+        ps = machine.paper_surface
+        raised_surface = ps.is_raised_surface_active() or (eff_book_mm is not None and eff_book_mm > 1.0)
+        surface_checks_active = raised_surface or ps.is_calibrated or (eff_book_mm is not None)
+        ps_for_env = (
+            ps.model_copy(update={"notebook_thickness_mm": eff_book_mm, "notebook_installed": eff_book_mm > 1.0})
+            if eff_book_mm is not None
+            else ps
+        )
+        z_err: ValidationIssue | None = None
+        if eff_book_mm is not None or ps.is_calibrated or ps.is_raised_surface_active():
+            try:
+                zp = machine.resolve_z_profile(eff_book_mm)
+                allowance = 0.25 if ps.pen_mount_type == "rigid" else ps.max_pen_compression_mm
+                z_threshold = (zp.pen_up_z_mm + zp.pen_down_z_mm) * 0.5
+                min_safe_contact_val = max(
+                    machine.min_allowed_z_mm,
+                    zp.pen_down_z_mm - allowance,
+                    ps_for_env.min_safe_contact_z() if ps.is_calibrated else machine.min_allowed_z_mm,
+                )
+                min_req_pen_up_val = max(
+                    zp.pen_down_z_mm + min(2.0, machine.effective_pen_lift_height_mm() * 0.5),
+                    ps_for_env.min_required_pen_up_z() if ps.is_calibrated else 0.0,
+                )
+                min_req_safe_travel_val = max(
+                    zp.pen_up_z_mm,
+                    ps_for_env.min_required_safe_travel_z() if ps.is_calibrated else 0.0,
+                )
+            except MachineConfigError as exc:
+                z_err = ValidationIssue(
+                    severity="ERROR",
+                    line_number=0,
+                    code="INVALID_Z_COMPENSATION",
+                    message=str(exc),
+                )
+                z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
+                min_safe_contact_val = machine.min_allowed_z_mm
+                min_req_pen_up_val = machine.min_allowed_z_mm + 2.0
+                min_req_safe_travel_val = machine.min_allowed_z_mm + 4.0
+        else:
+            z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
+            min_safe_contact_val = ps.min_safe_contact_z()
+            min_req_pen_up_val = ps.min_required_pen_up_z()
+            min_req_safe_travel_val = ps.min_required_safe_travel_z()
+        return (
+            raised_surface,
+            surface_checks_active,
+            ps_for_env,
+            z_threshold,
+            min_safe_contact_val,
+            min_req_pen_up_val,
+            min_req_safe_travel_val,
+            z_err,
+        )
 
     def validate(
         self,
@@ -91,54 +155,24 @@ class GCodeValidator:
                 break
 
         eff_book_mm = book_thickness_mm if book_thickness_mm is not None else header_book_mm
-        raised_surface = ps.is_raised_surface_active() or (eff_book_mm is not None and eff_book_mm > 1.0)
-        surface_checks_active = raised_surface or ps.is_calibrated or (eff_book_mm is not None)
-
-        ps_for_env = (
-            ps.model_copy(update={"notebook_thickness_mm": eff_book_mm, "notebook_installed": eff_book_mm > 1.0})
-            if eff_book_mm is not None
-            else ps
-        )
-
-        if eff_book_mm is not None or ps.is_calibrated or ps.is_raised_surface_active():
-            try:
-                zp = machine.resolve_z_profile(eff_book_mm)
-                allowance = 0.25 if ps.pen_mount_type == "rigid" else ps.max_pen_compression_mm
-                z_threshold = (zp.pen_up_z_mm + zp.pen_down_z_mm) * 0.5
-                min_safe_contact_val = max(
-                    machine.min_allowed_z_mm,
-                    zp.pen_down_z_mm - allowance,
-                    ps_for_env.min_safe_contact_z() if ps.is_calibrated else machine.min_allowed_z_mm,
-                )
-                min_req_pen_up_val = max(
-                    zp.pen_down_z_mm + min(2.0, machine.effective_pen_lift_height_mm() * 0.5),
-                    ps_for_env.min_required_pen_up_z() if ps.is_calibrated else 0.0,
-                )
-                min_req_safe_travel_val = max(
-                    zp.pen_up_z_mm,
-                    ps_for_env.min_required_safe_travel_z() if ps.is_calibrated else 0.0,
-                )
-            except MachineConfigError as exc:
-                errors.append(
-                    ValidationIssue(
-                        severity="ERROR",
-                        line_number=0,
-                        code="INVALID_Z_COMPENSATION",
-                        message=str(exc),
-                    )
-                )
-                z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
-                min_safe_contact_val = machine.min_allowed_z_mm
-                min_req_pen_up_val = machine.min_allowed_z_mm + 2.0
-                min_req_safe_travel_val = machine.min_allowed_z_mm + 4.0
-        else:
-            z_threshold = (machine.effective_z_pen_up() + machine.effective_z_pen_down()) * 0.5
-            min_safe_contact_val = ps.min_safe_contact_z()
-            min_req_pen_up_val = ps.min_required_pen_up_z()
-            min_req_safe_travel_val = ps.min_required_safe_travel_z()
+        (
+            raised_surface,
+            surface_checks_active,
+            ps_for_env,
+            z_threshold,
+            min_safe_contact_val,
+            min_req_pen_up_val,
+            min_req_safe_travel_val,
+            z_env_err,
+        ) = self._resolve_surface_limits(machine, eff_book_mm)
+        if z_env_err is not None:
+            errors.append(z_env_err)
 
         saw_startup_xy = False
         startup_max_z_seen: float | None = None
+        homing_requires_coord_reassert = False
+        saw_g21_post_home = False
+        saw_g90_post_home = False
 
         if surface_checks_active:
             if ps.coordinate_reference_lost or (
@@ -202,6 +236,25 @@ class GCodeValidator:
         zs: list[float] = []
 
         for line_idx, raw_line in enumerate(lines, start=1):
+            if book_thickness_mm is None and raw_line.lstrip().startswith(";"):
+                m_pg_bt = _PAGE_BOOK_COMMENT_RE.match(raw_line.strip())
+                if m_pg_bt:
+                    try:
+                        eff_book_mm = float(m_pg_bt.group(1))
+                        (
+                            raised_surface,
+                            surface_checks_active,
+                            ps_for_env,
+                            z_threshold,
+                            min_safe_contact_val,
+                            min_req_pen_up_val,
+                            min_req_safe_travel_val,
+                            z_env_err,
+                        ) = self._resolve_surface_limits(machine, eff_book_mm)
+                        if z_env_err is not None:
+                            errors.append(z_env_err.model_copy(update={"line_number": line_idx}))
+                    except ValueError:
+                        pass
             code_part = raw_line.split(";", 1)[0].strip()
             if not code_part:
                 continue
@@ -258,9 +311,11 @@ class GCodeValidator:
             command_count += 1
             if norm_cmd == "G21":
                 saw_g21 = True
+                saw_g21_post_home = True
                 continue
             if norm_cmd == "G90":
                 saw_g90 = True
+                saw_g90_post_home = True
                 continue
             if norm_cmd == "G28":
                 # Validate axis letters only
@@ -278,8 +333,8 @@ class GCodeValidator:
                         )
                 homes_z = (not axes) or ("Z" in axes)
                 homes_xy = (not axes) or ("X" in axes) or ("Y" in axes)
-                if raised_surface or ps.notebook_installed:
-                    if homes_z:
+                if raised_surface or ps.notebook_installed or surface_checks_active:
+                    if homes_z and (raised_surface or ps.notebook_installed):
                         errors.append(
                             ValidationIssue(
                                 severity="ERROR",
@@ -292,18 +347,67 @@ class GCodeValidator:
                                 raw_line=raw_line,
                             )
                         )
-                    elif homes_xy and (not ps.allow_xy_homing_with_notebook or ps.xy_homing_obstructed):
+                    elif homes_xy and ps.xy_homing_obstructed:
                         errors.append(
                             ValidationIssue(
                                 severity="ERROR",
                                 line_number=line_idx,
                                 code="UNSAFE_XY_HOMING_OBSTRUCTED",
-                                message="X/Y homing while notebook is installed is disabled until clearance is verified.",
+                                message="X/Y homing while notebook is installed is disabled because XY homing is obstructed.",
                                 raw_line=raw_line,
                             )
                         )
-                cur_x = 0.0
-                cur_y = 0.0
+                    elif homes_xy and not homes_z and (
+                        cur_z is None or cur_z < min_req_safe_travel_val - 0.01
+                    ):
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=line_idx,
+                                code="UNSAFE_XY_HOMING_LOW_Z",
+                                message=(
+                                    f"X/Y homing attempted before lifting pen to safe travel Z "
+                                    f"(cur_z={cur_z}, required>={min_req_safe_travel_val:.3f} mm)."
+                                ),
+                                raw_line=raw_line,
+                            )
+                        )
+                if homes_xy and not homes_z and cur_z is not None:
+                    h_assess = evaluate_homing_safety(
+                        machine,
+                        book_thickness_mm=eff_book_mm,
+                        z_lift_mm=cur_z,
+                        current_xy=(cur_x, cur_y) if (cur_x is not None and cur_y is not None) else None,
+                    )
+                    if not h_assess.is_safe and h_assess.reason_code in {"OBSTACLE_COLLISION", "OBSTRUCTED_PATH", "INSUFFICIENT_Z_CLEARANCE", "AXIS_LIMIT_EXCEEDED"}:
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=line_idx,
+                                code="UNSAFE_XY_HOMING_OBSTRUCTED",
+                                message="; ".join(h_assess.block_reasons),
+                                raw_line=raw_line,
+                            )
+                        )
+                if saw_startup_xy:
+                    homing_requires_coord_reassert = True
+                    saw_g21_post_home = False
+                    saw_g90_post_home = False
+                if homes_xy:
+                    try:
+                        hx, hy = machine.expected_home_xy()
+                        cur_x = hx if (not axes or "X" in axes) else cur_x
+                        cur_y = hy if (not axes or "Y" in axes) else cur_y
+                    except MachineConfigError as exc:
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=line_idx,
+                                code="UNCONFIRMED_HOME_REFERENCE",
+                                message=str(exc),
+                                raw_line=raw_line,
+                            )
+                        )
                 cur_z = 0.0 if homes_z else cur_z
                 continue
 
@@ -523,6 +627,18 @@ class GCodeValidator:
 
             is_pen_down_now = new_z is not None and new_z <= z_threshold
             if has_xy:
+                if homing_requires_coord_reassert:
+                    if not (saw_g21_post_home and saw_g90_post_home):
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=line_idx,
+                                code="COORDINATE_STATE_NOT_REASSERTED",
+                                message="XY motion attempted after homing without re-asserting G21 and G90.",
+                                raw_line=raw_line,
+                            )
+                        )
+                    homing_requires_coord_reassert = False
                 saw_startup_xy = True
                 if new_z is None:
                     errors.append(
@@ -825,6 +941,19 @@ class GCodeValidator:
 
         if machine.pause_command not in {"SEPARATE_FILES", "M0", "M25"}:
             failures.append(f"Check 10 failed: Unsupported pause command '{machine.pause_command}'.")
+
+        has_xy_homing_moves = any(
+            ln.split(";", 1)[0].strip().upper().startswith("G28 X Y")
+            and "Z" not in ln.split(";", 1)[0].strip().upper().split()[1:]
+            for ln in gcode_text.splitlines()
+        )
+        if has_xy_homing_moves or is_multipass:
+            h_assess = evaluate_homing_safety(machine, book_thickness_mm=eff_book_mm)
+            if not h_assess.is_safe:
+                failures.append(
+                    f"Homing safety check failed [{h_assess.reason_code}]: {'; '.join(h_assess.block_reasons)} "
+                    f"({h_assess.required_user_decision})"
+                )
 
         if failures:
             logger.warning("Export readiness checks failed (%d): %s", len(failures), "; ".join(failures[:3]))

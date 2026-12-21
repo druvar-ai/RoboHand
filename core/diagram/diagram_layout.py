@@ -236,6 +236,8 @@ class DocumentLayoutEngine:
                                             block_kind=txt_kind,  # type: ignore[arg-type]
                                             text=str(b_meta.get("text", "")),
                                             bbox_mm=compute_strokes_bbox(b_strokes),
+                                            anchor_x_mm=b_meta.get("anchor_x_mm"),
+                                            anchor_y_mm=b_meta.get("anchor_y_mm"),
                                             strokes=b_strokes,
                                         )
                                     )
@@ -245,6 +247,8 @@ class DocumentLayoutEngine:
                                     block_kind=txt_kind,  # type: ignore[arg-type]
                                     text=pg.text_content,
                                     bbox_mm=compute_strokes_bbox(pg.strokes),
+                                    anchor_x_mm=margin_l,
+                                    anchor_y_mm=max(margin_t, cursor_y - cfg.writing_size_mm),
                                     strokes=pg.strokes,
                                 )
                             )

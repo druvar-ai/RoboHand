@@ -46,9 +46,10 @@ class PrintJobManagerPage(BasePage):
         form = QFormLayout(export_box)
 
         self.job_name_edit = QLineEdit()
-        self.job_name_edit.setPlaceholderText("e.g., Lab_Report_Page1")
-        self.cb_split_pages = QCheckBox("Export Separate File Per Page (recommended for multi-page)")
-        self.cb_split_pages.setChecked(True)
+        self.job_name_edit.setPlaceholderText("e.g., Lab_Report_Combined")
+        self.cb_split_pages = QCheckBox("Export Combined Multi-Page File")
+        self.cb_split_pages.setChecked(False)
+        self.cb_split_pages.setVisible(False)
 
         self.export_btn = QPushButton("Export G-code")
         self.export_btn.setToolTip(
@@ -197,16 +198,9 @@ class PrintJobManagerPage(BasePage):
         target_dir = Path(target_dir_str)
         job_name = sanitize_filename(self.job_name_edit.text().strip() or "handwrite_job")
 
-        exported_files: list[Path] = []
-        if self.cb_split_pages.isChecked() and len(gen.per_page_gcode) > 1:
-            for idx, pg_code in enumerate(gen.per_page_gcode, start=1):
-                out_path = target_dir / f"{job_name}_page_{idx:03d}.gcode"
-                atomic_write_text(out_path, pg_code)
-                exported_files.append(out_path)
-        else:
-            out_path = target_dir / f"{job_name}.gcode"
-            atomic_write_text(out_path, gen.combined_gcode)
-            exported_files.append(out_path)
+        out_path = target_dir / f"{job_name}.gcode"
+        atomic_write_text(out_path, gen.combined_gcode)
+        exported_files = [out_path]
 
         # Record job & audit log in SQLite
         cal_id = None

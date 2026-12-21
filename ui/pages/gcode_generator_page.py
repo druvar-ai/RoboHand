@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -95,16 +96,8 @@ class GCodeGeneratorPage(BasePage):
 
         self.export_pass_btn = QPushButton("Export Passes")
         self.export_pass_btn.setProperty("secondary", True)
-        self.export_pass_btn.setToolTip(
-            "Export Separate Per-Pass G-code Files\n"
-            "Prompts for a folder and exports separate validated pass files\n"
-            "(handwrite_pass_1.gcode, ...), recommended when firmware pause is unverified.\n"
-            "• Generates new G-code: No (requires valid current G-code)\n"
-            "• Validates before export: Requires passing validation\n"
-            "• Overwrites existing files: Never silently (asks before replacing)"
-        )
+        self.export_pass_btn.setVisible(False)
         self.export_pass_btn.setEnabled(False)
-        self.export_pass_btn.clicked.connect(self._export_per_pass_files)
 
         self.compat_btn = QPushButton("Compat Report")
         self.compat_btn.setProperty("secondary", True)
@@ -118,10 +111,9 @@ class GCodeGeneratorPage(BasePage):
 
         self.export_btn = QPushButton("Export G-code")
         self.export_btn.setToolTip(
-            "Export Validated G-code\n"
-            "Exports the currently generated and validated G-code to a file\n"
-            "location of your choice (preserving separate per-pass files for\n"
-            "unverified multi-pass pause configurations).\n"
+            "Export Combined Validated G-code\n"
+            "Exports the entire multi-page document as ONE combined validated\n"
+            ".gcode file with safe XY homing and 3s transition waits.\n"
             "• Generates new G-code: No (requires up-to-date validated G-code)\n"
             "• Validates before export: Requires passing validation\n"
             "• Overwrites existing files: Never silently (asks before replacing)"
@@ -135,7 +127,6 @@ class GCodeGeneratorPage(BasePage):
             self.sim_btn,
             self.compat_btn,
             self.checkpoint_btn,
-            self.export_pass_btn,
             self.export_btn,
         ):
             btn.setFixedHeight(32)
@@ -175,13 +166,43 @@ class GCodeGeneratorPage(BasePage):
         self.root_layout.addWidget(self.approval_bar)
 
         opts_row = QHBoxLayout()
-        self.cb_pause = QCheckBox("Pause Between Pages (Configured Firmware Command)")
+        self.cb_pause = QCheckBox("Auto Home + 3s Transition Wait Between Sections/Pages")
         self.cb_pause.setChecked(True)
         self.cb_pause.setToolTip(
-            "Inserts safe pen lift, park move, page-turn message (M117), and configured pause command "
-            "(or exports per-page files when set to SEPARATE_FILES)."
+            "Lifts pen, safely homes XY (G28 X Y), waits 3 seconds (G4 P3000),\n"
+            "performs tiny positioning indication dot, and combines all sections/pages in ONE file."
         )
         self.cb_accel = QCheckBox("Emit M204 Acceleration Limit")
+        self.cb_accel.setChecked(True)
+
+        self._user_edited_speeds = False
+        self.write_speed_spin = QDoubleSpinBox()
+        self.write_speed_spin.setRange(60.0, 12000.0)
+        self.write_speed_spin.setSingleStep(100.0)
+        self.write_speed_spin.setDecimals(0)
+        self.write_speed_spin.setSuffix(" mm/min")
+        self.write_speed_spin.setValue(3000.0)
+        self.write_speed_spin.setToolTip("Configured handwriting speed (F feedrate during pen-down moves).")
+        self.write_speed_spin.valueChanged.connect(lambda _v: setattr(self, "_user_edited_speeds", True))
+
+        self.travel_speed_spin = QDoubleSpinBox()
+        self.travel_speed_spin.setRange(60.0, 18000.0)
+        self.travel_speed_spin.setSingleStep(200.0)
+        self.travel_speed_spin.setDecimals(0)
+        self.travel_speed_spin.setSuffix(" mm/min")
+        self.travel_speed_spin.setValue(7200.0)
+        self.travel_speed_spin.setToolTip("Configured non-writing rapid travel speed (F feedrate during G0 moves).")
+        self.travel_speed_spin.valueChanged.connect(lambda _v: setattr(self, "_user_edited_speeds", True))
+
+        self.z_speed_spin = QDoubleSpinBox()
+        self.z_speed_spin.setRange(30.0, 3000.0)
+        self.z_speed_spin.setSingleStep(50.0)
+        self.z_speed_spin.setDecimals(0)
+        self.z_speed_spin.setSuffix(" mm/min")
+        self.z_speed_spin.setValue(1200.0)
+        self.z_speed_spin.setToolTip("Configured Z-axis pen lift and lower feedrate.")
+        self.z_speed_spin.valueChanged.connect(lambda _v: setattr(self, "_user_edited_speeds", True))
+
         self.export_target_combo = QComboBox()
         self.export_target_combo.addItem("Target: Native Pen Plotter G-code", "native_plotter")
         self.export_target_combo.addItem("Target: Inspection & Preview Export (Annotated)", "inspection_preview")
@@ -192,6 +213,16 @@ class GCodeGeneratorPage(BasePage):
         opts_row.addWidget(self.export_target_combo)
         opts_row.addWidget(self.summary_label, 1)
         self.root_layout.addLayout(opts_row)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Write Speed:"))
+        speed_row.addWidget(self.write_speed_spin)
+        speed_row.addWidget(QLabel("Travel Speed:"))
+        speed_row.addWidget(self.travel_speed_spin)
+        speed_row.addWidget(QLabel("Z Speed:"))
+        speed_row.addWidget(self.z_speed_spin)
+        speed_row.addStretch(1)
+        self.root_layout.addLayout(speed_row)
 
         split = QHBoxLayout()
 
@@ -215,9 +246,27 @@ class GCodeGeneratorPage(BasePage):
         self.root_layout.addLayout(split, 1)
         container.editor_bridge.document_changed.connect(self._on_external_doc_changed)
 
+    def _sync_speed_controls_from_machine(self) -> None:
+        machine = self.container.active_state.active_machine
+        if machine is None:
+            return
+        self.write_speed_spin.setMaximum(machine.max_xy_speed_mm_min)
+        self.travel_speed_spin.setMaximum(machine.max_xy_speed_mm_min)
+        self.z_speed_spin.setMaximum(machine.max_z_speed_mm_min)
+        if not self._user_edited_speeds:
+            for spin, val in (
+                (self.write_speed_spin, machine.writing_speed_mm_min),
+                (self.travel_speed_spin, machine.travel_speed_mm_min),
+                (self.z_speed_spin, machine.z_speed_mm_min),
+            ):
+                spin.blockSignals(True)
+                spin.setValue(val)
+                spin.blockSignals(False)
+
     def on_activated(self) -> None:
         st = self.container.active_state
         ensure_drawing_document(st)
+        self._sync_speed_controls_from_machine()
         gen = st.generated_gcode
         if gen is not None:
             self._populate(gen)
@@ -247,9 +296,7 @@ class GCodeGeneratorPage(BasePage):
         self.sim_btn.setEnabled(has_gen and has_machine)
         self.checkpoint_btn.setEnabled(bool(has_gen and gen.pause_count > 0))
         self.export_btn.setEnabled(has_gen and is_valid and not is_outdated and is_approved)
-        self.export_pass_btn.setEnabled(
-            bool(has_gen and is_valid and not is_outdated and is_approved and len(gen.per_pass_gcode) > 1)
-        )
+        self.export_pass_btn.setEnabled(False)
 
     def _generate(self) -> None:
         st = self.container.active_state
@@ -263,12 +310,15 @@ class GCodeGeneratorPage(BasePage):
             QMessageBox.warning(self, "No Machine Profile", "Configure a machine profile first.")
             return
 
+        self._sync_speed_controls_from_machine()
         cfg = GCodeGenerationConfig(
             orientation=st.page_config.orientation,
             book_thickness_mm=st.page_config.book_thickness_mm,
             page_turn_thickness_delta_mm=st.page_config.page_turn_thickness_delta_mm,
             per_page_thickness_mm=dict(st.page_config.per_page_thickness_mm),
-            writing_speed_mm_min=st.synthesis_config.writing_speed_mm_min,
+            writing_speed_mm_min=self.write_speed_spin.value(),
+            travel_speed_mm_min=self.travel_speed_spin.value(),
+            z_speed_mm_min=self.z_speed_spin.value(),
             include_page_pause=self.cb_pause.isChecked(),
             emit_accel_limits=self.cb_accel.isChecked(),
         )
@@ -547,50 +597,9 @@ class GCodeGeneratorPage(BasePage):
         if not out_str:
             return
         dest = Path(out_str)
-
-        # Preserve separate per-pass or per-page files when firmware pause is unverified or SEPARATE_FILES is selected
-        unverified_pause = (
-            machine is not None
-            and (not machine.pause_firmware_verified or machine.pause_command == "SEPARATE_FILES")
-        )
-        if len(gen.per_pass_gcode) > 1 and unverified_pause:
-            stem = dest.stem
-            pass_paths = [dest.parent / f"{stem}_pass_{i + 1}.gcode" for i in range(len(gen.per_pass_gcode))]
-            if not self._confirm_overwrite_if_needed(pass_paths):
-                return
-            for ppath, pcode in zip(pass_paths, gen.per_pass_gcode):
-                atomic_write_text(ppath, pcode)
-            self.status_message.emit(
-                f"Exported {len(pass_paths)} separate pass files (pause firmware unverified)"
-            )
-            QMessageBox.information(
-                self,
-                "Separate Per-Pass Files Preserved",
-                "Because firmware multi-pass pause is unverified or set to SEPARATE_FILES,\n"
-                "exported separate safe pass files instead of a single paused job:\n"
-                + "\n".join(f"- {p.name}" for p in pass_paths),
-            )
-            return
-
-        if len(gen.per_page_gcode) > 1 and unverified_pause:
-            stem = dest.stem
-            page_paths = [dest.parent / f"{stem}_page_{i + 1}.gcode" for i in range(len(gen.per_page_gcode))]
-            if not self._confirm_overwrite_if_needed(page_paths):
-                return
-            for ppath, pcode in zip(page_paths, gen.per_page_gcode):
-                atomic_write_text(ppath, pcode)
-            self.status_message.emit(
-                f"Exported {len(page_paths)} separate per-page files ({machine.pause_command if machine else 'SEPARATE_FILES'})"
-            )
-            QMessageBox.information(
-                self,
-                "Separate Per-Page Files Exported",
-                "Exported separate page G-code files for safe page-turning (or verify M25/M0 in Hardware Setup):\n"
-                + "\n".join(f"- {p.name}" for p in page_paths),
-            )
-            return
-
         if not self._confirm_overwrite_if_needed([dest]):
             return
         atomic_write_text(dest, gen.combined_gcode)
-        self.status_message.emit(f"Exported validated G-code to {dest.name}")
+        self.status_message.emit(
+            f"Exported combined {gen.page_count}-page validated G-code to {dest.name}"
+        )

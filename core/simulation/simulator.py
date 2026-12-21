@@ -298,6 +298,14 @@ class GCodeSimulator:
                 total_time_s += 4.0
                 continue
 
+            if cmd == "G4":
+                params = {m.group(1): float(m.group(2)) for m in _PARAM_RE.finditer(code_part)}
+                if "P" in params and params["P"] > 0:
+                    total_time_s += params["P"] / 1000.0
+                elif "S" in params and params["S"] > 0:
+                    total_time_s += params["S"]
+                continue
+
             if cmd in {"M0", "M25"}:
                 pause_events.append(
                     {
