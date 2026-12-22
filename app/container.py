@@ -13,6 +13,7 @@ from core.diagram.diagram_layout import DocumentLayoutEngine
 from core.diagram.diagram_vectorizer import DiagramVectorizer
 from core.document.editor_session import DocumentEditorBridge
 from core.document.extractor import DocumentExtractor
+from core.gcode.exporter import CombinedGCodeExporter
 from core.gcode.generator import GCodeGenerator
 from core.gcode.validator import GCodeValidator
 from core.handwriting.features import HandwritingFeatureExtractor
@@ -69,6 +70,7 @@ class ServiceContainer:
         )
         self.gcode_validator = GCodeValidator()
         self.gcode_generator = GCodeGenerator(validator=self.gcode_validator)
+        self.gcode_exporter = CombinedGCodeExporter()
         self.project_manager = ProjectManager(self.config.projects_dir, self.repo)
         self.editor_bridge = DocumentEditorBridge()
 

@@ -29,7 +29,7 @@ class RepositionCheckpoint(BaseModel):
     instructions: list[str] = Field(default_factory=lambda: list(DEFAULT_REPOSITION_INSTRUCTIONS))
     settling_delay_s: float = Field(default=2.0, ge=0.0, le=30.0)
     auto_resume: bool = False  # Always False: user must explicitly confirm Resume
-    pause_command: Literal["SEPARATE_FILES", "M0", "M25"] = "SEPARATE_FILES"
+    pause_command: Literal["SINGLE_FILE", "M0", "M25", "SEPARATE_FILES"] = "SINGLE_FILE"
     recommended_shift_y_mm: float = 0.0
     registration_mark_y_mm: float = 0.0
 
@@ -161,8 +161,10 @@ def build_multipass_plan(
     span_y = max(10.0, uy1 - uy0)
 
     overlap_cfg = min(float(machine.multipass_overlap_mm), span_y * 0.25)
-    pause_cmd: Literal["SEPARATE_FILES", "M0", "M25"] = (
-        machine.pause_command if machine.pause_firmware_verified else "SEPARATE_FILES"
+    pause_cmd: Literal["SINGLE_FILE", "M0", "M25", "SEPARATE_FILES"] = (
+        machine.pause_command
+        if (machine.pause_firmware_verified and machine.pause_command in {"M0", "M25"})
+        else "SINGLE_FILE"
     )
 
     all_passes: list[PassSegmentPlan] = []

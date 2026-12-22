@@ -1,7 +1,7 @@
 {
   "name": "Anycubic Kobra 2 Neo (Uncalibrated Template)",
   "model_name": "Anycubic Kobra 2 Neo",
-  "profile_version": "2.3",
+  "profile_version": "2.4",
   "firmware_flavor": "Marlin",
   "is_calibrated": false,
   "calibration_warning": "Uncalibrated nominal template. Offsets (+65.0, 0.0, -10.0 mm) are initial physical reference estimates for the side-mounted pen holder. Complete Manual Calibration before physical plotting.",
@@ -33,7 +33,7 @@
   "safe_travel_lift_mm": 12.0,
   "writing_pressure_offset_mm": 0.0,
   "vertical_offset_verified": false,
-  "pause_command": "SEPARATE_FILES",
+  "pause_command": "SINGLE_FILE",
   "pause_firmware_verified": false,
   "pause_settling_delay_s": 3.0,
   "safe_z_mm": 15.0,

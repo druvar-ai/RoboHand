@@ -25,10 +25,10 @@ from PySide6.QtWidgets import (
 from app.container import ServiceContainer
 from core.document.editor_session import ensure_drawing_document
 from core.gcode.compatibility import (
-    build_inspection_preview_gcode,
     compare_gcode_files,
     evaluate_gcode_compatibility,
 )
+from core.gcode.exporter import GCodeExportError, resolve_single_file_pause_summary
 from core.gcode.models import GCodeGenerationConfig, GeneratedGCode
 from core.printer.multipass import MultiPassDocumentPlan
 from core.security import atomic_write_text
@@ -93,11 +93,6 @@ class GCodeGeneratorPage(BasePage):
         )
         self.checkpoint_btn.setEnabled(False)
         self.checkpoint_btn.clicked.connect(self._inspect_checkpoint)
-
-        self.export_pass_btn = QPushButton("Export Passes")
-        self.export_pass_btn.setProperty("secondary", True)
-        self.export_pass_btn.setVisible(False)
-        self.export_pass_btn.setEnabled(False)
 
         self.compat_btn = QPushButton("Compat Report")
         self.compat_btn.setProperty("secondary", True)
@@ -164,6 +159,16 @@ class GCodeGeneratorPage(BasePage):
         app_lay.addWidget(self.review_preview_btn)
         self.approval_bar.setVisible(False)
         self.root_layout.addWidget(self.approval_bar)
+
+        self.export_confirmation_banner = QLabel("")
+        self.export_confirmation_banner.setWordWrap(True)
+        self.export_confirmation_banner.setStyleSheet(
+            "background-color: #E7F2E5; color: #203328; border: 1px solid #398354; "
+            "border-radius: 6px; padding: 6px 10px; font-weight: 600;"
+        )
+        self.export_confirmation_banner.setVisible(False)
+        self.root_layout.addWidget(self.export_confirmation_banner)
+        self._last_export_dialog: QMessageBox | None = None
 
         opts_row = QHBoxLayout()
         self.cb_pause = QCheckBox("Auto Home + 3s Transition Wait Between Sections/Pages")
@@ -296,7 +301,6 @@ class GCodeGeneratorPage(BasePage):
         self.sim_btn.setEnabled(has_gen and has_machine)
         self.checkpoint_btn.setEnabled(bool(has_gen and gen.pause_count > 0))
         self.export_btn.setEnabled(has_gen and is_valid and not is_outdated and is_approved)
-        self.export_pass_btn.setEnabled(False)
 
     def _generate(self) -> None:
         st = self.container.active_state
@@ -371,7 +375,7 @@ class GCodeGeneratorPage(BasePage):
         mp_tag = f" | Passes: {gen.pass_count}, Pauses: {gen.pause_count}" if gen.pass_count > gen.page_count else ""
         stale_tag = " [OUTDATED]" if self.container.active_state.gcode_outdated else ""
         thick_mm = self.container.active_state.page_config.book_thickness_mm
-        pause_mode = gen.pause_command_used or "SEPARATE_FILES"
+        pause_mode = resolve_single_file_pause_summary(gen, self.container.active_state.active_machine)
         self.summary_label.setText(
             f"Validation: {status}{stale_tag} | Pages: {gen.page_count}{mp_tag} | "
             f"Book: {thick_mm:.1f} mm | Pause: {pause_mode} | "
@@ -418,67 +422,6 @@ class GCodeGeneratorPage(BasePage):
             self,
             "Confirm Overwrite",
             f"The following G-code file(s) already exist:\n{names}\n\nReplace existing file(s)?",
-        )
-
-    def _export_per_pass_files(self) -> None:
-        st = self.container.active_state
-        gen = st.generated_gcode
-        machine = st.active_machine
-        if gen is None or len(gen.per_pass_gcode) <= 1:
-            return
-        if st.gcode_outdated:
-            QMessageBox.warning(
-                self,
-                "Outdated G-Code",
-                "Document geometry changed since G-code was generated. Click 'Generate & Validate' first.",
-            )
-            return
-        if not st.preview_approved:
-            QMessageBox.warning(
-                self,
-                "Preview Approval Required",
-                "Please review and approve the handwriting preview before exporting G-code.",
-            )
-            return
-        if machine is not None:
-            pc = st.page_config
-            pw, ph = pc.effective_dimensions()
-            ready, reasons = self.container.gcode_validator.validate_export_readiness(
-                gen.combined_gcode,
-                machine,
-                paper_width_mm=pw,
-                paper_height_mm=ph,
-                orientation=pc.orientation,
-                is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
-                require_verified_profile=False,
-            )
-            if not ready:
-                QMessageBox.critical(
-                    self,
-                    "Export Blocked — Safety Validation Failed",
-                    "Cannot export per-pass G-code until all safety checks pass:\n\n• " + "\n• ".join(reasons),
-                )
-                return
-        out_dir = QFileDialog.getExistingDirectory(
-            self,
-            "Select Folder for Per-Pass G-Code Files",
-            str(self.container.config.projects_dir),
-        )
-        if not out_dir:
-            return
-        out_path = Path(out_dir)
-        targets = [out_path / f"handwrite_pass_{idx + 1}.gcode" for idx in range(len(gen.per_pass_gcode))]
-        if not self._confirm_overwrite_if_needed(targets):
-            return
-        for target, pass_gcode in zip(targets, gen.per_pass_gcode):
-            atomic_write_text(target, pass_gcode)
-        self.status_message.emit(f"Exported {len(targets)} separate per-pass G-code files to {out_path.name}")
-        QMessageBox.information(
-            self,
-            "Per-Pass G-Code Exported",
-            "Exported separate safe per-pass G-code files:\n"
-            + "\n".join(f"- {t.name}" for t in targets)
-            + "\n\nReposition the notebook manually before running each subsequent pass file.",
         )
 
     def _show_compatibility_report(self) -> None:
@@ -552,54 +495,81 @@ class GCodeGeneratorPage(BasePage):
             if machine is None:
                 QMessageBox.warning(self, "No Machine Profile", "Select a machine profile first.")
                 return
-            out_str, _ = QFileDialog.getSaveFileName(
-                self,
-                "Export Inspection & Preview G-Code (Viewing Only)",
-                str(self.container.config.projects_dir / "handwrite_inspection_preview.gcode"),
-                "G-Code Files (*.gcode)",
-            )
-            if not out_str:
-                return
-            dest = Path(out_str)
-            if not self._confirm_overwrite_if_needed([dest]):
-                return
-            preview_txt = build_inspection_preview_gcode(gen.combined_gcode, machine, generated=gen)
-            atomic_write_text(dest, preview_txt)
-            self.status_message.emit(f"Exported annotated Inspection & Preview G-code to {dest.name}")
-            return
-
-        if machine is not None:
-            pc = st.page_config
-            pw, ph = pc.effective_dimensions()
-            ready, reasons = self.container.gcode_validator.validate_export_readiness(
-                gen.combined_gcode,
-                machine,
-                paper_width_mm=pw,
-                paper_height_mm=ph,
-                orientation=pc.orientation,
-                is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
-                require_verified_profile=False,
-            )
-            if not ready:
-                QMessageBox.critical(
-                    self,
-                    "Export Blocked — Safety Validation Failed",
-                    "Cannot export G-code until all safety checks pass:\n\n• " + "\n• ".join(reasons),
+            dialog_title = "Export Inspection & Preview G-Code (Viewing Only)"
+            default_path = str(self.container.config.projects_dir / "handwrite_inspection_preview.gcode")
+        else:
+            if machine is not None:
+                pc = st.page_config
+                pw, ph = pc.effective_dimensions()
+                ready, reasons = self.container.gcode_validator.validate_export_readiness(
+                    gen.combined_gcode,
+                    machine,
+                    paper_width_mm=pw,
+                    paper_height_mm=ph,
+                    orientation=pc.orientation,
+                    is_multipass=bool(gen.multipass_plan.get("requires_multipass") or gen.pass_count > gen.page_count),
+                    require_verified_profile=False,
                 )
-                return
+                if not ready:
+                    QMessageBox.critical(
+                        self,
+                        "Export Blocked — Safety Validation Failed",
+                        "Cannot export G-code until all safety checks pass:\n\n• " + "\n• ".join(reasons),
+                    )
+                    return
+            dialog_title = "Export Validated Combined G-Code"
+            default_path = str(self.container.config.projects_dir / "handwrite_job.gcode")
 
         out_str, _ = QFileDialog.getSaveFileName(
             self,
-            "Export Validated G-Code",
-            str(self.container.config.projects_dir / "handwrite_job.gcode"),
+            dialog_title,
+            default_path,
             "G-Code Files (*.gcode)",
         )
         if not out_str:
             return
         dest = Path(out_str)
+        if dest.suffix.lower() != ".gcode":
+            dest = dest.with_suffix(".gcode")
         if not self._confirm_overwrite_if_needed([dest]):
             return
-        atomic_write_text(dest, gen.combined_gcode)
-        self.status_message.emit(
-            f"Exported combined {gen.page_count}-page validated G-code to {dest.name}"
+
+        try:
+            result = self.container.gcode_exporter.export_combined_gcode(
+                generated=gen,
+                dest_path=dest,
+                machine=machine,
+                page_config=st.page_config,
+                validator=self.container.gcode_validator,
+                export_target=target,  # type: ignore[arg-type]
+                gcode_outdated=st.gcode_outdated,
+                preview_approved=st.preview_approved,
+            )
+        except GCodeExportError as exc:
+            if exc.is_warning:
+                QMessageBox.warning(self, exc.title, exc.message)
+            else:
+                QMessageBox.critical(self, exc.title, exc.message)
+            return
+
+        confirm_text = (
+            f"Exported single combined G-code file: {result.filename} "
+            f"({result.page_count} page(s), {result.pass_count} pass(es)) — "
+            f"Location: {result.file_path}"
         )
+        self.export_confirmation_banner.setText(confirm_text)
+        self.export_confirmation_banner.setVisible(True)
+        self.status_message.emit(confirm_text)
+
+        dlg = QMessageBox(
+            QMessageBox.Icon.Information,
+            "Combined G-Code Export Complete",
+            f"Exported ONE combined G-code file containing all pages and passes:\n\n"
+            f"Filename: {result.filename}\n"
+            f"Location: {result.file_path}\n"
+            f"Pages: {result.page_count} | Passes: {result.pass_count}",
+            QMessageBox.StandardButton.Ok,
+            self,
+        )
+        self._last_export_dialog = dlg
+        dlg.open()

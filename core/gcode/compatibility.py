@@ -456,7 +456,10 @@ def evaluate_gcode_compatibility(
         pen_nozzle_calibration_state=status_lbl,
         notebook_thickness_mm=eff_nb_thick,
         nozzle_clearance_mm=eff_nozzle_clr,
-        multipass_config=f"Overlap {machine.multipass_overlap_mm:.1f} mm | Mode {machine.pause_command}",
+        multipass_config=(
+            f"Overlap {machine.multipass_overlap_mm:.1f} mm | "
+            f"Mode {'SINGLE_FILE (legacy SEPARATE_FILES bypassed)' if machine.pause_command == 'SEPARATE_FILES' else machine.pause_command}"
+        ),
         pause_command_compatibility=pause_compat,
         hardware_execution_ready=hw_ready,
         hardware_block_reasons=list(dict.fromkeys(block_reasons)),

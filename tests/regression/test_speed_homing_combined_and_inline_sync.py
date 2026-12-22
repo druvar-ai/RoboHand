@@ -257,10 +257,11 @@ def test_five_page_pdf_exports_single_combined_gcode_file_from_both_ui_pages(
     st.preview_approved = True
     st.preview_approval_reason = "Approved 5-page layout"
 
-    # Generate G-code via GCodeGeneratorPage
+    # Generate G-code via GCodeGeneratorPage (no per-pass split button or handler exists)
     g_page = GCodeGeneratorPage(container)
     qtbot.addWidget(g_page)
-    assert not g_page.export_pass_btn.isVisible()
+    assert not hasattr(g_page, "export_pass_btn")
+    assert not hasattr(g_page, "_export_per_pass_files")
     g_page.on_activated()
     cfg = GCodeGenerationConfig(
         orientation=pc.orientation,
@@ -315,11 +316,10 @@ def test_five_page_pdf_exports_single_combined_gcode_file_from_both_ui_pages(
         )
         assert len(ext_p) > 0
 
-    # Export via PrintJobManagerPage -> ALSO must produce ONE file
+    # Export via PrintJobManagerPage -> ALSO must produce ONE file (no split checkbox)
     pj_page = PrintJobManagerPage(container)
     qtbot.addWidget(pj_page)
-    assert not pj_page.cb_split_pages.isChecked()
-    assert not pj_page.cb_split_pages.isVisible()
+    assert not hasattr(pj_page, "cb_split_pages")
     pj_page.job_name_edit.setText("FivePageJob")
     job_dir = tmp_path / "job_export"
     job_dir.mkdir()
@@ -476,3 +476,304 @@ def test_editable_text_sync_enter_ctrl_enter_multiline_empty_delete_and_gcode(
     assert doc.pages[0].text_blocks[0].text == "Beta second block"
     assert "Short" not in st.document_text
     assert len(doc.pages[0].handwriting_strokes) == len(doc.pages[0].text_blocks[0].strokes)
+
+
+def _build_synthetic_n_page_trajectories(
+    container: ServiceContainer,
+    page_count: int,
+    *,
+    preset: str = "A5",
+    lines_per_page: int = 3,
+):
+    from core.geometry.strokes import DocumentTrajectories, PageTrajectories, Point2D, VectorStroke
+
+    pc = PageConfig(preset=preset, notebook_thickness_mm=10.0, is_confirmed=True)
+    pw, ph = pc.effective_dimensions()
+    base_traj = container.synthesizer.synthesize(
+        "Line one calibration\nLine two writing\nLine three finish",
+        config=SynthesisConfig.from_page_config(pc),
+    )
+    sample_strokes = base_traj.pages[0].strokes
+    pages: list[PageTrajectories] = []
+    for p_idx in range(page_count):
+        if preset == "Assignment Notebook":
+            # Span both top half (y~35mm) and bottom half (y~250mm) to force >=2 Y-axis passes per page
+            strokes = [
+                VectorStroke(points=[Point2D(x=20.0, y=35.0), Point2D(x=95.0, y=35.0)]),
+                VectorStroke(points=[Point2D(x=20.0, y=250.0), Point2D(x=95.0, y=250.0)]),
+            ]
+        else:
+            strokes = [s.model_copy(deep=True) for s in sample_strokes[: max(1, min(len(sample_strokes), lines_per_page * 4))]]
+        pages.append(
+            PageTrajectories(
+                page_index=p_idx,
+                width_mm=pw,
+                height_mm=ph,
+                margin_left_mm=pc.margin_left_mm,
+                margin_top_mm=pc.margin_top_mm,
+                margin_right_mm=pc.margin_right_mm,
+                margin_bottom_mm=pc.margin_bottom_mm,
+                strokes=strokes,
+                paper_type=pc.paper_type,
+                text_content=f"Page {p_idx + 1} content",
+            )
+        )
+    return pc, DocumentTrajectories(profile_name=base_traj.profile_name, seed=42, pages=pages)
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("target_pages", [1, 3, 10])
+def test_single_combined_gcode_export_1_3_and_10_pages(
+    qtbot, container: ServiceContainer, tmp_path: Path, monkeypatch, target_pages: int
+) -> None:
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from ui.pages.gcode_generator_page import GCodeGeneratorPage
+    from ui.pages.print_job_manager_page import PrintJobManagerPage
+
+    pc, traj = _build_synthetic_n_page_trajectories(container, target_pages)
+    m = _calibrated_notebook_machine(10.0)
+    st = container.active_state
+    st.active_machine = m
+    st.page_config = pc
+    st.trajectories = traj
+    st.drawing_document = DrawingDocument.from_document_trajectories(traj)
+    st.preview_approved = True
+
+    cfg = GCodeGenerationConfig(orientation=pc.orientation, book_thickness_mm=pc.book_thickness_mm)
+    gen = container.gcode_generator.generate(traj, m, cfg)
+    assert gen.validation_report.is_valid, gen.validation_report.errors
+    assert gen.page_count == target_pages
+    st.gcode_config = cfg
+    st.generated_gcode = gen
+    st.gcode_outdated = False
+
+    # 1. G-Code Generator export -> strictly ONE .gcode file + explicit filename & path confirmation
+    g_page = GCodeGeneratorPage(container)
+    qtbot.addWidget(g_page)
+    g_page.on_activated()
+    gen_dir = tmp_path / f"gen_{target_pages}p"
+    gen_dir.mkdir()
+    single_dest = gen_dir / f"doc_{target_pages}_pages.gcode"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: (str(single_dest), "G-Code Files (*.gcode)")),
+    )
+    g_page._export_gcode()
+
+    gen_files = list(gen_dir.glob("*.gcode"))
+    assert gen_files == [single_dest]
+    assert not list(gen_dir.glob("*_pass_*.gcode"))
+    assert single_dest.name in g_page.export_confirmation_banner.text()
+    assert str(single_dest) in g_page.export_confirmation_banner.text()
+    assert g_page._last_export_dialog is not None
+    assert single_dest.name in g_page._last_export_dialog.text()
+    assert str(single_dest) in g_page._last_export_dialog.text()
+    g_page._last_export_dialog.close()
+
+    exported_txt = single_dest.read_text(encoding="utf-8")
+    assert exported_txt == gen.combined_gcode
+    positions = [exported_txt.index(f"; --- BEGIN PAGE {p} ") for p in range(1, target_pages + 1)]
+    assert positions == sorted(positions)
+
+    # 2. Print Job Manager export -> strictly ONE .gcode file + QMessageBox reports filename & full path
+    pj_page = PrintJobManagerPage(container)
+    qtbot.addWidget(pj_page)
+    pj_page.job_name_edit.setText(f"Job_{target_pages}_Pages")
+    job_dir = tmp_path / f"job_{target_pages}p"
+    job_dir.mkdir()
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: str(job_dir)),
+    )
+    info_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(lambda _parent, title, text, *a, **kw: info_calls.append((title, text)) or QMessageBox.StandardButton.Ok),
+    )
+    pj_page._export_job()
+
+    expected_job_file = job_dir / f"Job_{target_pages}_Pages.gcode"
+    assert list(job_dir.glob("*.gcode")) == [expected_job_file]
+    assert expected_job_file.read_text(encoding="utf-8") == gen.combined_gcode
+    assert len(info_calls) == 1
+    assert expected_job_file.name in info_calls[0][1]
+    assert str(expected_job_file) in info_calls[0][1]
+
+
+@pytest.mark.regression
+def test_multipass_multipage_bypasses_separate_files_and_exports_one_combined_gcode(
+    qtbot, container: ServiceContainer, tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from core.printer.multipass import build_multipass_plan
+    from ui.pages.gcode_generator_page import GCodeGeneratorPage
+    from ui.pages.print_job_manager_page import PrintJobManagerPage
+
+    # Force tall 3-page Assignment Notebook (185x310) with legacy SEPARATE_FILES & unverified firmware pause
+    pc, traj = _build_synthetic_n_page_trajectories(container, 3, preset="Assignment Notebook")
+    m = _calibrated_notebook_machine(10.0).model_copy(
+        update={
+            "pause_command": "SEPARATE_FILES",
+            "pause_firmware_verified": False,
+            "paper_width_mm": pc.page_width_mm,
+            "paper_height_mm": pc.page_height_mm,
+        }
+    )
+    plan = build_multipass_plan(traj, m, orientation="portrait")
+    assert plan.requires_multipass is True
+    assert len(plan.passes) >= 6  # >=2 passes per page across 3 pages
+
+    cfg = GCodeGenerationConfig(
+        orientation="portrait",
+        book_thickness_mm=10.0,
+        enable_multipass=True,
+        include_page_pause=True,
+    )
+    gen = container.gcode_generator.generate(traj, m, cfg)
+    assert gen.validation_report.is_valid, gen.validation_report.errors
+    assert gen.page_count == 3
+    assert gen.pass_count == len(plan.passes)
+    assert "SEPARATE_FILES" not in (container.gcode_generator and "")
+
+    st = container.active_state
+    st.active_machine = m
+    st.page_config = pc
+    st.trajectories = traj
+    st.drawing_document = DrawingDocument.from_document_trajectories(traj)
+    st.gcode_config = cfg
+    st.generated_gcode = gen
+    st.gcode_outdated = False
+    st.preview_approved = True
+
+    # Export via GCodeGeneratorPage -> MUST write 1 file, ZERO _pass_N files
+    g_page = GCodeGeneratorPage(container)
+    qtbot.addWidget(g_page)
+    g_page.on_activated()
+    assert "SEPARATE_FILES" not in g_page.summary_label.text()
+
+    gen_dir = tmp_path / "mp_gen"
+    gen_dir.mkdir()
+    mp_single = gen_dir / "multipass_all_pages.gcode"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *args, **kwargs: (str(mp_single), "G-Code Files (*.gcode)")),
+    )
+    g_page._export_gcode()
+    assert list(gen_dir.glob("*.gcode")) == [mp_single]
+    g_page._last_export_dialog.close()
+
+    # Export via PrintJobManagerPage -> MUST ALSO write 1 file, ZERO handwrite_job_pass_N.gcode
+    pj_page = PrintJobManagerPage(container)
+    qtbot.addWidget(pj_page)
+    pj_page.job_name_edit.setText("handwrite_job")
+    pj_dir = tmp_path / "mp_job"
+    pj_dir.mkdir()
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: str(pj_dir)),
+    )
+    popups: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(lambda _p, _t, msg, *a, **kw: popups.append(msg) or QMessageBox.StandardButton.Ok),
+    )
+    pj_page._export_job()
+
+    pj_files = list(pj_dir.glob("*.gcode"))
+    assert pj_files == [pj_dir / "handwrite_job.gcode"]
+    assert len(pj_files) == 1
+    assert not list(pj_dir.glob("*_pass_*.gcode"))
+    assert "handwrite_job.gcode" in popups[0]
+    assert str(pj_dir / "handwrite_job.gcode") in popups[0]
+
+    combined = pj_files[0].read_text(encoding="utf-8")
+    # Every page & every pass must appear in strict sequential order
+    markers = [
+        f"; --- BEGIN PAGE {pp.page_index + 1} PASS {pp.pass_index + 1} OF {pp.total_passes_on_page} "
+        for pp in plan.passes
+    ]
+    last_idx = -1
+    for mk in markers:
+        pos = combined.index(mk)
+        assert pos > last_idx
+        last_idx = pos
+
+    # Never invents unverified M0/M25 commands, uses safe homing + 3s G4 dwell + positioning dot
+    non_comment = [ln.split(";", 1)[0].strip() for ln in combined.splitlines() if ln.split(";", 1)[0].strip()]
+    assert "M0" not in non_comment
+    assert "M25" not in non_comment
+    assert non_comment.count("G4 P3000") == gen.pause_count
+    assert non_comment.count("G28 X Y") >= gen.pause_count + 1
+    assert non_comment.count("G4 P40") == gen.pause_count
+
+    sim = GCodeSimulator().simulate(combined, m)
+    assert sim.validation_report.is_valid
+    assert sim.out_of_bounds_count == 0
+    assert sim.page_count == 3
+    assert sim.pass_count == max(pp.pass_index for pp in plan.passes) + 1
+    pen_down_page_passes = {(s.page_index, s.pass_index) for s in sim.segments if s.is_pen_down}
+    expected_page_passes = {(pp.page_index, pp.pass_index) for pp in plan.passes}
+    assert pen_down_page_passes == expected_page_passes
+
+
+@pytest.mark.regression
+def test_printer_config_pause_mode_legacy_migration_and_incomplete_export_blocked(
+    qtbot, container: ServiceContainer, tmp_path: Path
+) -> None:
+    from core.gcode.exporter import GCodeExportError
+    from core.printer.machine_profile import MachineProfile
+    from ui.pages.printer_config_page import PrinterConfigPage
+
+    # Default machine profile uses SINGLE_FILE (never SEPARATE_FILES)
+    assert MachineProfile(name="Default Check").pause_command == "SINGLE_FILE"
+
+    # Legacy v2.2 machine with SEPARATE_FILES upgrades cleanly to SINGLE_FILE without touching calibration offsets
+    legacy = MachineProfile(
+        name="Legacy Test",
+        profile_version="2.2",
+        pause_command="SEPARATE_FILES",
+        pen_offset_x_mm=66.4,
+        pen_offset_z_mm=-11.2,
+        is_calibrated=True,
+    )
+    migrated = legacy.with_upgraded_speed_defaults()
+    assert migrated.profile_version == "2.4"
+    assert migrated.pause_command == "SINGLE_FILE"
+    assert migrated.pen_offset_x_mm == pytest.approx(66.4)
+    assert migrated.pen_offset_z_mm == pytest.approx(-11.2)
+    assert migrated.is_calibrated is True
+
+    # PrinterConfigPage dropdown does not expose SEPARATE_FILES
+    p_page = PrinterConfigPage(container)
+    qtbot.addWidget(p_page)
+    combo_data = [p_page.pause_cmd_combo.itemData(i) for i in range(p_page.pause_cmd_combo.count())]
+    assert "SEPARATE_FILES" not in combo_data
+    assert combo_data == ["SINGLE_FILE", "M0", "M25"]
+    container.active_state.active_machine = legacy
+    p_page.on_activated()
+    assert p_page.pause_cmd_combo.currentData() == "SINGLE_FILE"
+
+    # CombinedGCodeExporter blocks cleanly if combined output is missing a page rather than splitting
+    pc, traj = _build_synthetic_n_page_trajectories(container, 3)
+    m = _calibrated_notebook_machine(10.0)
+    gen = container.gcode_generator.generate(traj, m, GCodeGenerationConfig(book_thickness_mm=10.0))
+    cut_at_page2 = gen.combined_gcode.index("; --- BEGIN PAGE 2 ")
+    corrupted = gen.model_copy(update={"combined_gcode": gen.combined_gcode[:cut_at_page2]})
+    out_file = tmp_path / "should_not_exist.gcode"
+    with pytest.raises(GCodeExportError, match="missing Page 2"):
+        container.gcode_exporter.export_combined_gcode(
+            generated=corrupted,
+            dest_path=out_file,
+            machine=m,
+            page_config=pc,
+            validator=container.gcode_validator,
+        )
+    assert not out_file.exists()

@@ -939,7 +939,7 @@ class GCodeValidator:
         if not rep.is_valid:
             failures.extend(f"Check 8/9/10 failed (L{e.line_number} {e.code}): {e.message}" for e in rep.errors)
 
-        if machine.pause_command not in {"SEPARATE_FILES", "M0", "M25"}:
+        if machine.pause_command not in {"SINGLE_FILE", "SEPARATE_FILES", "M0", "M25"}:
             failures.append(f"Check 10 failed: Unsupported pause command '{machine.pause_command}'.")
 
         has_xy_homing_moves = any(

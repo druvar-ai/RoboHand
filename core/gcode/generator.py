@@ -250,6 +250,12 @@ class GCodeGenerator:
 
         per_page_gcode: list[str] = []
         per_pass_gcode: list[str] = []
+        per_pass_book_mm: list[float] = []
+        effective_pause_mode = (
+            machine.pause_command
+            if (machine.pause_firmware_verified and machine.pause_command in {"M0", "M25"})
+            else "SINGLE_FILE (Auto Home + 3s Dwell)"
+        )
         combined_lines: list[str] = [
             "; HandWrite Studio - Validated Native Pen Plotting G-Code",
             f"; Target Machine: {machine.model_name} ({machine.name})",
@@ -260,7 +266,7 @@ class GCodeGenerator:
             f"; Tool Geometry (mm): Pen-below-Nozzle={abs(machine.pen_offset_z_mm):.2f}, Nozzle Clearance={z0.nozzle_clearance_mm:.2f}, Mount Clearance={z0.mount_clearance_mm:.2f}",
             f"; Derived Carriage Z (mm): Down={z_down:.3f}, Up={z_up:.3f}, SafeTravel={z_safe:.3f} | SurfaceZ={z0.surface_z_mm:.3f}",
             f"; Profile: {trajectories.profile_name} | Seed: {trajectories.seed} | Pages: {len(trajectories.pages)} | Orientation: {cfg.orientation}",
-            f"; Pause Command: {machine.pause_command} (Firmware Verified: {'YES' if machine.pause_firmware_verified else 'NO'})",
+            f"; Transition Mode: {effective_pause_mode} | Output: SINGLE_COMBINED_FILE",
             f"; Multi-Pass Mode: {'ACTIVE' if (mp_plan and mp_plan.requires_multipass) else 'SINGLE-PASS'}",
             "; Units: Millimeters (G21) | Positioning: Absolute (G90) | XYZ Only | Heating/Extrusion/Probing: DISABLED",
         ]
@@ -359,6 +365,7 @@ class GCodeGenerator:
                         *p_end,
                     ]
                     per_pass_gcode.append("\n".join(standalone_pass) + "\n")
+                    per_pass_book_mm.append(zp.book_thickness_mm)
 
                     page_combined_body.append(pass_header)
                     page_combined_body.extend(pass_body)
@@ -508,6 +515,7 @@ class GCodeGenerator:
                 standalone_txt = "\n".join(standalone) + "\n"
                 per_page_gcode.append(standalone_txt)
                 per_pass_gcode.append(standalone_txt)
+                per_pass_book_mm.append(zp.book_thickness_mm)
 
                 combined_lines.append(
                     f"; --- BEGIN PAGE {idx + 1} (Book={zp.book_thickness_mm:.2f}mm, SurfaceZ={zp.surface_z_mm:.2f}mm) ---"
@@ -559,7 +567,8 @@ class GCodeGenerator:
                     )
                 report.is_valid = False
         for pass_i, pass_code in enumerate(per_pass_gcode):
-            pp_rep = self._validator.validate(pass_code, machine, book_thickness_mm=min_book_mm)
+            p_book_mm = per_pass_book_mm[pass_i] if pass_i < len(per_pass_book_mm) else min_book_mm
+            pp_rep = self._validator.validate(pass_code, machine, book_thickness_mm=p_book_mm)
             if not pp_rep.is_valid:
                 for err in pp_rep.errors:
                     report.errors.append(

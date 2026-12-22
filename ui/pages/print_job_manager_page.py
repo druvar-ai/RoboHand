@@ -7,7 +7,6 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -23,7 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from app.container import ServiceContainer
-from core.security import atomic_write_text, sanitize_filename
+from core.gcode.exporter import GCodeExportError
+from core.security import sanitize_filename
 from ui.pages.base_page import BasePage
 
 
@@ -47,15 +47,13 @@ class PrintJobManagerPage(BasePage):
 
         self.job_name_edit = QLineEdit()
         self.job_name_edit.setPlaceholderText("e.g., Lab_Report_Combined")
-        self.cb_split_pages = QCheckBox("Export Combined Multi-Page File")
-        self.cb_split_pages.setChecked(False)
-        self.cb_split_pages.setVisible(False)
 
-        self.export_btn = QPushButton("Export G-code")
+        self.export_btn = QPushButton("Export Combined G-code")
         self.export_btn.setToolTip(
-            "Export Validated G-code Job\n"
-            "Validates prerequisites and exports already-generated G-code\n"
-            "to your MicroSD or local folder and logs the job.\n"
+            "Export Single Combined Validated G-code Job\n"
+            "Validates prerequisites and exports the complete multi-page\n"
+            "document (all pages and passes) as ONE .gcode file to your\n"
+            "MicroSD or local folder and logs the job.\n"
             "• Generates new G-code: No\n"
             "• Validates existing G-code: Requires valid up-to-date G-code\n"
             "• Overwrites existing files: Never silently"
@@ -63,8 +61,11 @@ class PrintJobManagerPage(BasePage):
         self.export_btn.clicked.connect(self._export_job)
 
         form.addRow("Job Name:", self.job_name_edit)
-        form.addRow(self.cb_split_pages)
         form.addRow(self.export_btn)
+        self.export_confirmation_label = QLabel("")
+        self.export_confirmation_label.setWordWrap(True)
+        self.export_confirmation_label.setVisible(False)
+        form.addRow(self.export_confirmation_label)
         left_col.addWidget(export_box)
 
         guide_box = QGroupBox("Anycubic Kobra 2 Neo — MicroSD Transfer & Safety Guide")
@@ -73,7 +74,7 @@ class PrintJobManagerPage(BasePage):
         guide_txt.setReadOnly(True)
         guide_txt.setPlainText(
             "1. Insert a FAT32-formatted MicroSD card into your PC.\n"
-            "2. Click 'Create Job & Export G-Code to MicroSD...' and select the MicroSD root folder.\n"
+            "2. Click 'Export Combined G-code' and select the MicroSD root folder.\n"
             "3. Safely eject the MicroSD card and insert it into the Anycubic Kobra 2 Neo.\n"
             "4. Secure your paper flat on the print bed within the configured usable bounds.\n"
             "5. Mount the pen securely in your spring-loaded holder and confirm Z pen-up clearance.\n"
@@ -197,10 +198,25 @@ class PrintJobManagerPage(BasePage):
 
         target_dir = Path(target_dir_str)
         job_name = sanitize_filename(self.job_name_edit.text().strip() or "handwrite_job")
-
         out_path = target_dir / f"{job_name}.gcode"
-        atomic_write_text(out_path, gen.combined_gcode)
-        exported_files = [out_path]
+
+        try:
+            result = self.container.gcode_exporter.export_combined_gcode(
+                generated=gen,
+                dest_path=out_path,
+                machine=machine,
+                page_config=st.page_config,
+                validator=self.container.gcode_validator,
+                export_target="native_plotter",
+                gcode_outdated=st.gcode_outdated,
+                preview_approved=st.preview_approved,
+            )
+        except GCodeExportError as exc:
+            if exc.is_warning:
+                QMessageBox.warning(self, exc.title, exc.message)
+            else:
+                QMessageBox.critical(self, exc.title, exc.message)
+            return
 
         # Record job & audit log in SQLite
         cal_id = None
@@ -216,25 +232,38 @@ class PrintJobManagerPage(BasePage):
             handwriting_profile_id=st.active_profile_id,
             machine_profile_id=st.active_machine_id,
             calibration_id=cal_id,
-            gcode_path=str(exported_files[0]),
+            gcode_path=str(result.file_path),
             validation_report=gen.validation_report.model_dump(mode="json"),
             generation_settings={
                 "synthesis": st.synthesis_config.model_dump(mode="json"),
                 "gcode": st.gcode_config.model_dump(mode="json"),
             },
-            page_count=gen.page_count,
+            page_count=result.page_count,
             estimated_duration_s=gen.estimated_duration_s,
             total_path_length_mm=gen.total_writing_length_mm,
             pen_lifts=gen.pen_lifts,
         )
-        for fpath in exported_files:
-            self.container.repo.add_job_log(job_rec.id, f"Exported validated G-code file: {fpath}")
+        self.container.repo.add_job_log(
+            job_rec.id,
+            f"Exported single combined validated G-code file "
+            f"({result.page_count} page(s), {result.pass_count} pass(es)): {result.file_path}",
+        )
 
         self._reload_jobs()
-        self.status_message.emit(f"Exported {len(exported_files)} G-code file(s) for job '{job_name}'.")
+        confirm_msg = (
+            f"Exported single combined G-code file: {result.filename} "
+            f"({result.page_count} page(s), {result.pass_count} pass(es)) — "
+            f"Location: {result.file_path}"
+        )
+        self.export_confirmation_label.setText(confirm_msg)
+        self.export_confirmation_label.setVisible(True)
+        self.status_message.emit(confirm_msg)
         QMessageBox.information(
             self,
-            "Export Complete",
-            f"Exported {len(exported_files)} file(s) to:\n{target_dir}\n\n"
+            "Combined G-Code Export Complete",
+            f"Exported ONE combined G-code file containing all pages and passes:\n\n"
+            f"Filename: {result.filename}\n"
+            f"Location: {result.file_path}\n"
+            f"Pages: {result.page_count} | Passes: {result.pass_count}\n\n"
             "Safely eject the MicroSD card before inserting into Anycubic Kobra 2 Neo.",
         )

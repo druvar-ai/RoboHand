@@ -85,7 +85,7 @@ class CalibrationService:
         self,
         machine: MachineProfile,
         *,
-        pause_command: Literal["M25", "M0", "SEPARATE_FILES"] | None = None,
+        pause_command: Literal["SINGLE_FILE", "M25", "M0", "SEPARATE_FILES"] | None = None,
     ) -> CalibrationOperationResult:
         """Generate a short test script verifying firmware pause/resume and absolute coordinate retention."""
         zp = machine.resolve_z_profile(book_thickness_mm=0.0)
@@ -135,7 +135,7 @@ class CalibrationService:
             safety_notes=[
                 "Run on scrap paper taped to the bare bed first.",
                 f"Confirm the printer actually pauses cleanly at '{test_pause_cmd}', displays LCD prompt, and resumes without losing XY alignment between Mark 1 and Mark 2.",
-                "If pause hangs or ignores M0, test M25 (SD pause) or keep Pause Mode set to SEPARATE_FILES.",
+                "If pause hangs or ignores M0, test M25 (SD pause) or keep Pause Mode set to SINGLE_FILE (auto XY homing + 3s G4 dwell in one combined file).",
             ],
         )
 

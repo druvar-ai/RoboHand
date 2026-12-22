@@ -69,14 +69,14 @@ class ValidationReport(BaseModel):
 
 
 class GeneratedGCode(BaseModel):
-    """Complete G-code generation output including per-page files and validation report."""
+    """Complete G-code generation output including combined output and validation report."""
 
     combined_gcode: str
     per_page_gcode: list[str] = Field(default_factory=list)
     per_pass_gcode: list[str] = Field(default_factory=list)
     multipass_plan: dict[str, Any] = Field(default_factory=dict)
     z_profiles_by_page: list[dict[str, float]] = Field(default_factory=list)
-    pause_command_used: str = "SEPARATE_FILES"
+    pause_command_used: str = "SINGLE_FILE"
     validation_report: ValidationReport
     page_count: int = 1
     pass_count: int = 1

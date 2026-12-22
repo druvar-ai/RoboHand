@@ -201,7 +201,9 @@ class PrinterConfigPage(BasePage):
         self.cb_pause_verified = QCheckBox("Firmware pause command (M0/M25) verified on physical printer")
         self.cb_pause_verified.setChecked(False)
         self.pause_cmd_combo = QComboBox()
-        self.pause_cmd_combo.addItems(["SEPARATE_FILES", "M0", "M25"])
+        self.pause_cmd_combo.addItem("SINGLE_FILE (Auto Home XY + 3s Dwell)", "SINGLE_FILE")
+        self.pause_cmd_combo.addItem("M0 (Verified Firmware Pause + Single File)", "M0")
+        self.pause_cmd_combo.addItem("M25 (Verified SD Pause + Single File)", "M25")
         self.pause_delay = self._spin(0.0, 30.0, 3.0, " s")
         self.mp_overlap = self._spin(0.0, 40.0, 6.0, " mm")
         self.top_edge_align = self._spin(-50.0, 50.0, 0.0, " mm")
@@ -351,7 +353,9 @@ class PrinterConfigPage(BasePage):
             self.paper_thick.setValue(m.paper_thickness_mm)
 
             self.cb_pause_verified.setChecked(m.pause_firmware_verified)
-            self.pause_cmd_combo.setCurrentText(m.pause_command)
+            normalized_pause = "SINGLE_FILE" if m.pause_command == "SEPARATE_FILES" else m.pause_command
+            p_idx = self.pause_cmd_combo.findData(normalized_pause)
+            self.pause_cmd_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
             self.pause_delay.setValue(m.pause_settling_delay_s)
             self.mp_overlap.setValue(m.multipass_overlap_mm)
             self.top_edge_align.setValue(m.top_edge_alignment_y_mm)
@@ -467,7 +471,7 @@ class PrinterConfigPage(BasePage):
             vertical_offset_verified=self.cb_vertical_offset_verified.isChecked(),
             paper_surface_reference_mm=self.paper_surface_ref.value(),
             pause_firmware_verified=self.cb_pause_verified.isChecked(),
-            pause_command=self.pause_cmd_combo.currentText(),  # type: ignore[arg-type]
+            pause_command=self.pause_cmd_combo.currentData() or "SINGLE_FILE",  # type: ignore[arg-type]
             pause_settling_delay_s=self.pause_delay.value(),
             multipass_overlap_mm=self.mp_overlap.value(),
             top_edge_alignment_y_mm=self.top_edge_align.value(),
@@ -494,7 +498,12 @@ class PrinterConfigPage(BasePage):
             if (m.vertical_offset_verified or (m.is_calibrated and m.paper_surface.is_calibrated))
             else "ONE-TIME VERIFICATION PENDING (Initial -10.0 mm estimate active; verify once before physical print)"
         )
-        self.fit_banner.setText(f"Status: {cal_text} | Pause: {m.pause_command} | {msg} | Passes: {pass_cnt} ({mp_msg})")
+        pause_lbl = (
+            "Combined Single File"
+            if m.pause_command in {"SINGLE_FILE", "SEPARATE_FILES"}
+            else m.pause_command
+        )
+        self.fit_banner.setText(f"Status: {cal_text} | Pause: {pause_lbl} | {msg} | Passes: {pass_cnt} ({mp_msg})")
 
     def _save_profile(self) -> None:
         try:
