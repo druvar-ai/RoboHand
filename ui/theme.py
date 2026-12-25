@@ -200,36 +200,85 @@ QLabel {{
 QPushButton {{
     background-color: {p.primary_accent};
     color: #FFFFFF;
-    border: 1px solid {p.primary_accent};
-    border-radius: 6px;
-    padding: 7px 14px;
+    border: 1px solid {p.primary_accent_hover};
+    border-radius: 5px;
+    padding: 6px 13px;
+    min-height: 20px;
     font-weight: 600;
+    text-align: center;
 }}
 QPushButton:hover {{
     background-color: {p.primary_accent_hover};
-    border-color: {p.primary_accent_hover};
+    border: 1px solid {p.primary_accent_hover};
+}}
+QPushButton:pressed {{
+    background-color: {"#2F6340" if is_light else "#1d4ed8"};
+    border: 1px solid {"#255033" if is_light else "#1e40af"};
+}}
+QPushButton:focus {{
+    border: 2px solid {"#1D3E2B" if is_light else "#93c5fd"};
+    outline: none;
+}}
+QPushButton:checked {{
+    background-color: {"#2F6340" if is_light else "#1d4ed8"};
+    border: 1px solid {"#1D3E2B" if is_light else "#93c5fd"};
+    color: #FFFFFF;
 }}
 QPushButton:disabled {{
     background-color: {disabled_bg};
-    border-color: {disabled_bg};
+    border: 1px solid {p.border};
     color: {disabled_fg};
 }}
 QPushButton[secondary="true"] {{
     background-color: {sec_btn_bg};
     color: {sec_btn_text};
-    border: 1px solid {p.border};
+    border: 1px solid {p.secondary_accent if is_light else p.border};
 }}
 QPushButton[secondary="true"]:hover {{
     background-color: {sec_btn_hover};
+    border: 1px solid {p.primary_accent if is_light else "#64748b"};
     color: {"#FFFFFF" if is_light else sec_btn_text};
+}}
+QPushButton[secondary="true"]:pressed {{
+    background-color: {p.primary_accent if is_light else "#1e293b"};
+    border: 1px solid {p.primary_accent_hover if is_light else "#64748b"};
+    color: #FFFFFF;
+}}
+QPushButton[secondary="true"]:checked {{
+    background-color: {p.primary_accent};
+    border: 1px solid {p.primary_accent_hover};
+    color: #FFFFFF;
+}}
+QPushButton[secondary="true"]:focus {{
+    border: 2px solid {p.primary_accent};
+    outline: none;
+}}
+QPushButton[secondary="true"]:disabled {{
+    background-color: {disabled_bg};
+    border: 1px solid {p.border};
+    color: {disabled_fg};
 }}
 QPushButton[danger="true"] {{
     background-color: {p.error};
-    border-color: {p.error};
+    border: 1px solid {"#9A3B3B" if is_light else "#dc2626"};
     color: #FFFFFF;
 }}
 QPushButton[danger="true"]:hover {{
-    background-color: #a03e3e;
+    background-color: {"#9A3B3B" if is_light else "#dc2626"};
+    border: 1px solid {"#823131" if is_light else "#b91c1c"};
+}}
+QPushButton[danger="true"]:pressed {{
+    background-color: {"#7E2E2E" if is_light else "#b91c1c"};
+    border: 1px solid {"#662525" if is_light else "#991b1b"};
+}}
+QPushButton[danger="true"]:focus {{
+    border: 2px solid {"#4A1717" if is_light else "#fca5a5"};
+    outline: none;
+}}
+QPushButton[danger="true"]:disabled {{
+    background-color: {disabled_bg};
+    border: 1px solid {p.border};
+    color: {disabled_fg};
 }}
 QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background-color: {input_bg};

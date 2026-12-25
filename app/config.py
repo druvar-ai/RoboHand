@@ -42,9 +42,11 @@ class AppConfig(BaseModel):
     max_image_pixels: int = Field(default=40_000_000, ge=10_000, le=200_000_000)
     max_document_chars: int = Field(default=500_000, ge=100, le=5_000_000)
 
-    # OCR and ML options (local-only)
+    # OCR and ML options (local-only / offline-cached after initial model setup)
     tesseract_cmd: str | None = None
     enable_ml_refinement: bool = True
+    handwriting_ocr_model: str = "microsoft/trocr-base-handwritten"
+    handwriting_ocr_cache_dir: str | None = None
 
     # Editor autosave & crash recovery
     autosave_enabled: bool = True

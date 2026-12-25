@@ -70,10 +70,26 @@ def test_unicode_unsupported_character_flagged_never_silently_dropped() -> None:
 
 
 @pytest.mark.unit
-def test_image_ocr_reports_unavailable_cleanly_when_tesseract_missing(tmp_path: Path, monkeypatch) -> None:
+def test_image_ocr_reports_unavailable_cleanly_when_ocr_unavailable(tmp_path: Path, monkeypatch) -> None:
+    from core.document.handwriting_ocr import HandwritingOCRStatus
+
     img_path = tmp_path / "scan.png"
     img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
     monkeypatch.setattr("core.document.extractor.is_tesseract_available", lambda _cmd=None: False)
+    monkeypatch.setattr(
+        "core.document.extractor.check_handwriting_ocr_status",
+        lambda *_a, **_kw: HandwritingOCRStatus(
+            dependencies_installed=False,
+            missing_dependencies=["transformers"],
+            model_id="microsoft/trocr-base-handwritten",
+            model_cached_locally=False,
+            cache_dir=None,
+            device="cpu",
+            device_name="CPU",
+            ready_offline=False,
+            message="Handwriting OCR unavailable in test.",
+        ),
+    )
 
     with pytest.raises(OCRUnavailableError):
         DocumentExtractor().extract(img_path)

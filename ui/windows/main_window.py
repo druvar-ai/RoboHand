@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -34,6 +35,7 @@ from ui.pages.document_import_page import DocumentImportPage
 from ui.pages.gcode_generator_page import GCodeGeneratorPage
 from ui.pages.gcode_simulator_page import GCodeSimulatorPage
 from ui.pages.handwriting_preview_page import HandwritingPreviewPage
+from ui.pages.handwritten_extraction_page import HandwrittenExtractionPage
 from ui.pages.logs_diagnostics_page import LogsDiagnosticsPage
 from ui.pages.page_configuration_page import PageConfigurationPage
 from ui.pages.print_job_manager_page import PrintJobManagerPage
@@ -55,14 +57,44 @@ class MainWindow(QMainWindow):
         self.nav_manager = NavigationManager("dashboard")
         self._allow_close_prompt = True
         self.setWindowTitle(f"{container.config.app_name} v{container.config.app_version}")
-        self.resize(1400, 880)
-
         self._build_menu()
         self._build_layout()
         self._build_shortcuts()
         self._build_statusbar()
         self.apply_theme(container.config.theme)
+        self._fit_initial_geometry()
         self.navigate_to("dashboard", record_history=False)
+
+    def _fit_initial_geometry(self) -> None:
+        """Fit initial window size cleanly within the active monitor's available geometry."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(1400, max(800, int(avail.width() * 0.94)))
+            target_h = min(880, max(540, int(avail.height() * 0.92)))
+            self.setMinimumSize(min(920, avail.width()), min(580, avail.height()))
+            self.resize(target_w, target_h)
+            x = avail.x() + max(0, (avail.width() - target_w) // 2)
+            y = avail.y() + max(0, (avail.height() - target_h) // 2)
+            self.move(x, y)
+        else:
+            self.setMinimumSize(920, 580)
+            self.resize(1280, 760)
+
+    def toggle_fullscreen(self) -> None:
+        """Toggle fullscreen while preserving clean return to previous window state."""
+        if self.isFullScreen():
+            self.showNormal()
+            self._fit_initial_geometry()
+        else:
+            self.showFullScreen()
+
+    def toggle_maximize(self) -> None:
+        """Toggle maximized state strictly within the OS available monitor geometry."""
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showMaximized()
 
     def _build_menu(self) -> None:
         menubar = self.menuBar()
@@ -96,6 +128,14 @@ class MainWindow(QMainWindow):
         toggle_theme = QAction("Toggle Light Green / Dark Theme", self)
         toggle_theme.triggered.connect(self._toggle_theme)
         view_menu.addAction(toggle_theme)
+        view_menu.addSeparator()
+        max_act = QAction("Maximize / Restore", self)
+        max_act.triggered.connect(self.toggle_maximize)
+        view_menu.addAction(max_act)
+        fs_act = QAction("Toggle Fullscreen", self)
+        fs_act.setShortcut("F11")
+        fs_act.triggered.connect(self.toggle_fullscreen)
+        view_menu.addAction(fs_act)
 
     def _build_layout(self) -> None:
         central = QWidget()
@@ -107,7 +147,8 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(240)
+        sidebar.setMinimumWidth(200)
+        sidebar.setMaximumWidth(250)
         sb_lay = QVBoxLayout(sidebar)
         sb_lay.setContentsMargins(0, 0, 0, 0)
         sb_lay.setSpacing(2)
@@ -162,6 +203,7 @@ class MainWindow(QMainWindow):
         content_lay.addWidget(nav_bar)
 
         self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         content_lay.addWidget(self.stack, 1)
         root.addWidget(content_wrap, 1)
 
@@ -179,6 +221,7 @@ class MainWindow(QMainWindow):
             ProfileManagerPage,
             SampleAnalysisPage,
             RedInkRemovalPage,
+            HandwrittenExtractionPage,
             PrinterConfigPage,
             CalibrationPage,
             SettingsPage,
@@ -261,6 +304,11 @@ class MainWindow(QMainWindow):
     def navigate_to(self, page_key: str, *, record_history: bool = True) -> None:
         if page_key not in self._pages:
             return
+        # Preserve window state & geometry across page switches so content never resizes MainWindow
+        was_maximized = self.isMaximized()
+        was_fullscreen = self.isFullScreen()
+        saved_geom = self.geometry()
+
         if record_history:
             self.nav_manager.push(page_key)
         idx = self._page_keys.index(page_key)
@@ -275,6 +323,13 @@ class MainWindow(QMainWindow):
         self._pages[page_key].on_activated()
         self._update_nav_toolbar(page_key)
         self._refresh_statusbar_context()
+
+        if was_fullscreen and not self.isFullScreen():
+            self.showFullScreen()
+        elif was_maximized and not self.isMaximized():
+            self.showMaximized()
+        elif not was_maximized and not was_fullscreen and self.geometry() != saved_geom:
+            self.setGeometry(saved_geom)
 
     def navigate_back(self) -> None:
         target = self.nav_manager.back()
@@ -307,8 +362,9 @@ class MainWindow(QMainWindow):
         machine_name = st.active_machine.model_name if st.active_machine else "No Printer Profile"
         thick = st.page_config.book_thickness_mm
         orient = st.page_config.orientation.title()
+        dev_label = self.container.compute_device.status_label
         self._context_lbl.setText(
-            f"Project: {st.name} | Printer: {machine_name} | Book: {thick:.1f} mm ({orient})"
+            f"Project: {st.name} | Printer: {machine_name} | Book: {thick:.1f} mm ({orient}) | {dev_label}"
         )
 
     def confirm_discard_unsaved(self, action_label: str = "continue") -> bool:

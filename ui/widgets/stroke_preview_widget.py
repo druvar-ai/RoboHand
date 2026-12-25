@@ -878,15 +878,33 @@ class StrokePreviewWidget(QWidget):
     def selected_table_cell(self) -> tuple[str, int, int] | None:
         return self._selected_table_cell
 
-    def set_selection(self, kind: str, element_id: str) -> None:
-        if kind != self._selected_kind or element_id != self._selected_id:
+    def set_selection(self, kind: str, element_id: str, *, preserve_multi: bool = False) -> None:
+        pair = (kind, element_id) if (kind and element_id) else None
+        if preserve_multi and pair is not None and pair in self._multi_selected:
+            if kind != self._selected_kind or element_id != self._selected_id:
+                self._selected_kind = kind
+                self._selected_id = element_id
+                self._invalidate_pixmap_cache()
+                self.update()
+            return
+        if kind != self._selected_kind or element_id != self._selected_id or (not preserve_multi and len(self._multi_selected) > 1):
             self._selected_kind = kind
             self._selected_id = element_id
-            self._multi_selected = {(kind, element_id)} if (kind and element_id) else set()
+            self._multi_selected = {pair} if pair is not None else set()
             if kind != "table":
                 self._selected_table_cell = None
             self._invalidate_pixmap_cache()
             self.update()
+
+    def set_multi_selection(self, items: list[tuple[str, str]]) -> None:
+        clean = [(str(k), str(e)) for k, e in items if k and e]
+        self._multi_selected = set(clean)
+        if clean:
+            self._selected_kind, self._selected_id = clean[-1]
+        else:
+            self._selected_kind, self._selected_id = "", ""
+        self._invalidate_pixmap_cache()
+        self.update()
 
     def set_drawing_page(
         self,
@@ -1215,18 +1233,29 @@ class StrokePreviewWidget(QWidget):
             # Spatial front-to-back hit-testing using compiled _hit_index
             for kind, eid, bbox in self._hit_index:
                 if bbox.contains_point(mx, my, margin=2.0):
-                    shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                    if shift_held:
+                    mods = event.modifiers()
+                    multi_mod = bool(
+                        mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                    )
+                    if multi_mod:
                         pair = (kind, eid)
                         if pair in self._multi_selected:
                             self._multi_selected.remove(pair)
+                            if self._selected_kind == kind and self._selected_id == eid:
+                                if self._multi_selected:
+                                    self._selected_kind, self._selected_id = next(iter(self._multi_selected))
+                                else:
+                                    self._selected_kind, self._selected_id = "", ""
                         else:
                             self._multi_selected.add(pair)
+                            self._selected_kind = kind
+                            self._selected_id = eid
                         self.multi_selection_changed.emit(list(self._multi_selected))
                     else:
                         self._multi_selected = {(kind, eid)}
-                    self._selected_kind = kind
-                    self._selected_id = eid
+                        self._selected_kind = kind
+                        self._selected_id = eid
+                        self.multi_selection_changed.emit(list(self._multi_selected))
                     self._selected_table_cell = None
                     if kind == "table":
                         tbl = next((t for t in self._drawing_page.table_blocks if t.table_id == eid), None)
@@ -1238,15 +1267,16 @@ class StrokePreviewWidget(QWidget):
                                     break
                     self._drag_start_px = pos
                     self._drag_last_px = pos
-                    if kind == "reserved":
-                        self._drag_mode = "pan"
+                    if kind == "reserved" or multi_mod:
+                        self._drag_mode = "" if multi_mod else "pan"
+                        self._invalidate_pixmap_cache()
                     else:
-                        if kind == "text" and not shift_held:
+                        if kind == "text":
                             self._click_text_candidate = eid
                         self._drag_mode = f"move_{kind}"
                         self._drag_exclude_key = (kind, eid)
                         self._invalidate_pixmap_cache()
-                    self.element_selected.emit(kind, eid)
+                    self.element_selected.emit(self._selected_kind, self._selected_id)
                     self.update()
                     return
 
@@ -1256,6 +1286,7 @@ class StrokePreviewWidget(QWidget):
                 self._selected_table_cell = None
                 self._multi_selected.clear()
                 self._invalidate_pixmap_cache()
+                self.multi_selection_changed.emit([])
                 self.element_selected.emit("", "")
                 self.update()
 

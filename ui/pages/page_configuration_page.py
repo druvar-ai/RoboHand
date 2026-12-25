@@ -20,7 +20,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.container import ServiceContainer
-from core.handwriting.page_config import PAPER_PRESETS, RULE_SPACING_PRESETS_MM, PageConfig
+from core.handwriting.page_config import (
+    PAPER_PRESETS,
+    RECORD_BOOK_RULE_SPACING_MM,
+    RULE_SPACING_PRESETS_MM,
+    PageConfig,
+)
 from ui.dialogs.layout_confirm_dialog import LayoutConfirmationDialog
 from ui.generation_helper import (
     check_printer_bed_warning,
@@ -361,6 +366,11 @@ class PageConfigurationPage(BasePage):
                 self.margin_right.setValue(m["right"])
             if preset in th_map:
                 self.notebook_thickness_spin.setValue(th_map[preset])
+            if preset == "Record Notebook":
+                self.rule_spacing_spin.setValue(RECORD_BOOK_RULE_SPACING_MM)
+                rec_idx = self.rule_preset_combo.findText("7.5 mm (Record Book)")
+                if rec_idx >= 0:
+                    self.rule_preset_combo.setCurrentIndex(rec_idx)
         finally:
             self._syncing = False
         self._on_any_control_changed()

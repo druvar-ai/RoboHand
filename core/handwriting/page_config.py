@@ -31,8 +31,11 @@ PAPER_PRESETS: dict[str, tuple[float, float]] = {
     "Legal": (215.9, 355.6),
 }
 
+RECORD_BOOK_RULE_SPACING_MM = 7.5
+
 RULE_SPACING_PRESETS_MM: dict[str, float] = {
     "7 mm (Narrow)": 7.0,
+    "7.5 mm (Record Book)": 7.5,
     "8 mm (College)": 8.0,
     "9 mm (Wide)": 9.0,
     "10 mm (Large)": 10.0,
@@ -104,6 +107,8 @@ class PageConfig(BaseModel):
             pw, ph = PAPER_PRESETS[self.preset]
             self.page_width_mm = pw
             self.page_height_mm = ph
+        if self.preset == "Record Notebook" and "rule_spacing_mm" not in self.model_fields_set:
+            self.rule_spacing_mm = RECORD_BOOK_RULE_SPACING_MM
 
         eff_w, eff_h = self.effective_dimensions()
         usable_w = eff_w - self.margin_left_mm - self.margin_right_mm

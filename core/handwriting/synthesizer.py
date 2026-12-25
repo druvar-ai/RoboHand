@@ -66,7 +66,7 @@ class SynthesisConfig(BaseModel):
     word_spacing_scale: float = Field(default=1.0, ge=0.5, le=3.0)
     line_spacing_mm: float = Field(default=10.0, ge=4.0, le=40.0)
     paragraph_spacing_mm: float = Field(default=5.0, ge=0.0, le=40.0)
-    writing_speed_mm_min: float = Field(default=3000.0, gt=60.0, le=12000.0)
+    writing_speed_mm_min: float = Field(default=3600.0, gt=60.0, le=12000.0)
 
     # Naturalness & determinism
     natural_variation: float = Field(default=0.35, ge=0.0, le=1.0)

@@ -20,6 +20,7 @@ WORKFLOW_STEPS: list[WorkflowStepInfo] = [
     WorkflowStepInfo("profiles", "Handwriting Profile Manager", 2),
     WorkflowStepInfo("sample_analysis", "Sample Upload & Analysis", 3),
     WorkflowStepInfo("red_ink", "Red Ink Removal", 4),
+    WorkflowStepInfo("handwritten_extractor", "Handwritten Scan Extractor", None, is_workflow=False),
     WorkflowStepInfo("document_import", "Document Import", 5),
     WorkflowStepInfo("text_editor", "Text Editor", 6),
     WorkflowStepInfo("page_config", "Page & Book Thickness", 7),

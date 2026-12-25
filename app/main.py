@@ -24,11 +24,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--smoke-test", action="store_true")
         args, qt_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
 
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
 
         from app.container import ServiceContainer
         from ui.windows.main_window import MainWindow
 
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
         app = QApplication([sys.argv[0], *qt_args])
         app.setApplicationName("HandWrite Studio")
         app.setOrganizationName("HandWriteStudio")

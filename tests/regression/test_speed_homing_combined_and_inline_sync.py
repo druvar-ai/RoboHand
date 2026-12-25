@@ -73,14 +73,21 @@ def _calibrated_notebook_machine(book_mm: float = 14.0) -> MachineProfile:
 def test_speed_optimization_legacy_upgrade_and_configurability(
     qtbot, container: ServiceContainer
 ) -> None:
-    """Verify optimized default speeds, M204 limits, modal F emission, legacy upgrade, and UI configurability."""
+    """Verify 3600/9000/1200 default speeds, unchanged M204 limits, modal F emission, legacy upgrade, and UI sync."""
+    from core.gcode.generator import GCodeGenerationError
+    from ui.pages.printer_config_page import PrinterConfigPage
+    from ui.pages.text_editor_page import TextEditorPage
+
     m = container.active_state.active_machine
     assert m is not None
-    assert m.writing_speed_mm_min == pytest.approx(3000.0)
-    assert m.travel_speed_mm_min == pytest.approx(7200.0)
+    assert m.writing_speed_mm_min == pytest.approx(3600.0)
+    assert m.travel_speed_mm_min == pytest.approx(9000.0)
     assert m.z_speed_mm_min == pytest.approx(1200.0)
+    assert m.max_xy_speed_mm_min == pytest.approx(9000.0)
     assert m.max_accel_xy_mm_s2 == pytest.approx(1800.0)
+    assert m.max_accel_z_mm_s2 == pytest.approx(200.0)
     assert m.pause_settling_delay_s == pytest.approx(3.0)
+    assert SynthesisConfig().writing_speed_mm_min == pytest.approx(3600.0)
 
     # Legacy uncustomized v2.1 profile upgrades speed defaults without modifying calibration
     legacy_uncal = _calibrated_notebook_machine().model_copy(
@@ -94,17 +101,48 @@ def test_speed_optimization_legacy_upgrade_and_configurability(
         }
     )
     upgraded = legacy_uncal.with_upgraded_speed_defaults()
-    assert upgraded.writing_speed_mm_min == pytest.approx(3000.0)
-    assert upgraded.travel_speed_mm_min == pytest.approx(7200.0)
+    assert upgraded.profile_version == "2.5"
+    assert upgraded.writing_speed_mm_min == pytest.approx(3600.0)
+    assert upgraded.travel_speed_mm_min == pytest.approx(9000.0)
     assert upgraded.z_speed_mm_min == pytest.approx(1200.0)
+    assert upgraded.max_accel_xy_mm_s2 == pytest.approx(1800.0)
     assert upgraded.pause_settling_delay_s == pytest.approx(3.0)
     assert upgraded.is_calibrated is True
     assert upgraded.pen_offset_x_mm == pytest.approx(65.0)
     assert upgraded.pen_offset_z_mm == pytest.approx(-10.3)
 
-    # Custom user speeds on legacy profile remain preserved
+    # Uncustomized v2.4 profile (3000/7200) upgrades to 3600/9000 while keeping Z, accel, and calibration unchanged
+    v24_default = _calibrated_notebook_machine().model_copy(
+        update={
+            "profile_version": "2.4",
+            "writing_speed_mm_min": 3000.0,
+            "travel_speed_mm_min": 7200.0,
+            "z_speed_mm_min": 1200.0,
+            "max_accel_xy_mm_s2": 1800.0,
+        }
+    )
+    upgraded_v24 = v24_default.with_upgraded_speed_defaults()
+    assert upgraded_v24.profile_version == "2.5"
+    assert upgraded_v24.writing_speed_mm_min == pytest.approx(3600.0)
+    assert upgraded_v24.travel_speed_mm_min == pytest.approx(9000.0)
+    assert upgraded_v24.z_speed_mm_min == pytest.approx(1200.0)
+    assert upgraded_v24.max_accel_xy_mm_s2 == pytest.approx(1800.0)
+    assert upgraded_v24.pen_offset_x_mm == pytest.approx(65.0)
+    assert upgraded_v24.pen_offset_z_mm == pytest.approx(-10.3)
+
+    # Custom user speeds on legacy profiles remain preserved and machine limits are respected
     legacy_custom = legacy_uncal.model_copy(update={"writing_speed_mm_min": 2100.0})
     assert legacy_custom.with_upgraded_speed_defaults().writing_speed_mm_min == pytest.approx(2100.0)
+    v24_custom = v24_default.model_copy(
+        update={"writing_speed_mm_min": 2600.0, "travel_speed_mm_min": 6500.0}
+    )
+    upgraded_v24_custom = v24_custom.with_upgraded_speed_defaults()
+    assert upgraded_v24_custom.writing_speed_mm_min == pytest.approx(2600.0)
+    assert upgraded_v24_custom.travel_speed_mm_min == pytest.approx(6500.0)
+    v24_capped = v24_default.model_copy(update={"max_xy_speed_mm_min": 8000.0})
+    upgraded_v24_capped = v24_capped.with_upgraded_speed_defaults()
+    assert upgraded_v24_capped.writing_speed_mm_min == pytest.approx(3600.0)
+    assert upgraded_v24_capped.travel_speed_mm_min == pytest.approx(7200.0)
 
     pc = PageConfig(preset="Record Notebook", notebook_thickness_mm=14.0, is_confirmed=True)
     traj = container.synthesizer.synthesize(
@@ -115,26 +153,59 @@ def test_speed_optimization_legacy_upgrade_and_configurability(
     gen = container.gcode_generator.generate(traj, cal_m, GCodeGenerationConfig())
     assert gen.validation_report.is_valid, gen.validation_report.errors
     assert "M204 P1500 T1800" in gen.combined_gcode
-    assert "F3000" in gen.combined_gcode
-    assert "F7200" in gen.combined_gcode
+    assert "F3600" in gen.combined_gcode
+    assert "F9000" in gen.combined_gcode
     assert "F1200" in gen.combined_gcode
+    assert "F3000" not in gen.combined_gcode
+    assert "F7200" not in gen.combined_gcode
 
-    # Verify modal F omission inside continuous multi-point strokes while preserving point 1 F3000
+    # Verify modal F omission inside continuous multi-point strokes while preserving point 1 F3600
     g1_xy_lines = [
         ln.split(";", 1)[0].strip()
         for ln in gen.combined_gcode.splitlines()
         if ln.startswith("G1 X")
     ]
-    assert any("F3000" in ln for ln in g1_xy_lines)
-    assert any("F3000" not in ln for ln in g1_xy_lines)
+    assert any("F3600" in ln for ln in g1_xy_lines)
+    assert any("F3600" not in ln for ln in g1_xy_lines)
+    g0_xy_lines = [
+        ln.split(";", 1)[0].strip()
+        for ln in gen.combined_gcode.splitlines()
+        if ln.startswith("G0 X")
+    ]
+    assert g0_xy_lines and all("F9000" in ln for ln in g0_xy_lines)
 
-    # Configurable override via UI spinboxes propagates directly into G-code
+    # Safety limits are never bypassed
+    with pytest.raises(GCodeGenerationError, match="exceeds machine limit"):
+        container.gcode_generator.generate(
+            traj,
+            cal_m,
+            GCodeGenerationConfig(travel_speed_mm_min=9500.0),
+        )
+
+    # Synchronized UI defaults across GCodeGeneratorPage, PrinterConfigPage, and TextEditorPage
     container.active_state.active_machine = cal_m
     container.active_state.page_config = pc
     container.active_state.trajectories = traj
     g_page = GCodeGeneratorPage(container)
+    p_page = PrinterConfigPage(container)
+    t_page = TextEditorPage(container)
     qtbot.addWidget(g_page)
+    qtbot.addWidget(p_page)
+    qtbot.addWidget(t_page)
+    assert g_page.write_speed_spin.value() == pytest.approx(3600.0)
+    assert g_page.travel_speed_spin.value() == pytest.approx(9000.0)
+    assert g_page.z_speed_spin.value() == pytest.approx(1200.0)
+    assert p_page.write_speed.value() == pytest.approx(3600.0)
+    assert p_page.travel_speed.value() == pytest.approx(9000.0)
+    assert p_page.z_speed.value() == pytest.approx(1200.0)
+    assert t_page.writing_speed.value() == pytest.approx(3600.0)
+
     g_page.on_activated()
+    assert g_page.write_speed_spin.value() == pytest.approx(3600.0)
+    assert g_page.travel_speed_spin.value() == pytest.approx(9000.0)
+    assert g_page.z_speed_spin.value() == pytest.approx(1200.0)
+
+    # Configurable override via UI spinboxes propagates directly into G-code without altering geometry
     g_page.write_speed_spin.setValue(2400.0)
     g_page.travel_speed_spin.setValue(6000.0)
     g_page.z_speed_spin.setValue(1000.0)
@@ -151,6 +222,9 @@ def test_speed_optimization_legacy_upgrade_and_configurability(
     assert "F2400" in gen_custom.combined_gcode
     assert "F6000" in gen_custom.combined_gcode
     assert "F1000" in gen_custom.combined_gcode
+    assert gen_custom.total_writing_length_mm == pytest.approx(gen.total_writing_length_mm, abs=1e-6)
+    assert gen_custom.total_travel_length_mm == pytest.approx(gen.total_travel_length_mm, abs=1e-6)
+    assert gen_custom.pen_lifts == gen.pen_lifts
 
 
 @pytest.mark.regression
@@ -745,7 +819,7 @@ def test_printer_config_pause_mode_legacy_migration_and_incomplete_export_blocke
         is_calibrated=True,
     )
     migrated = legacy.with_upgraded_speed_defaults()
-    assert migrated.profile_version == "2.4"
+    assert migrated.profile_version == "2.5"
     assert migrated.pause_command == "SINGLE_FILE"
     assert migrated.pen_offset_x_mm == pytest.approx(66.4)
     assert migrated.pen_offset_z_mm == pytest.approx(-11.2)

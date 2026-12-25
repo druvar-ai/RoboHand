@@ -48,6 +48,7 @@ from core.document.editor_session import (
     _push_undo,
     _sync_state_after_edit,
     delete_element,
+    delete_elements,
     duplicate_element,
     ensure_drawing_document,
     insert_library_diagram_into_page,
@@ -56,6 +57,7 @@ from core.document.editor_session import (
     move_element_between_pages,
     move_table_block,
     move_text_block,
+    move_text_blocks_between_pages,
     redo_edit,
     resize_diagram_block,
     resize_table_block,
@@ -127,6 +129,7 @@ class FullPagePreviewWindow(QWidget):
         self._diag_dlg: DiagramComponentsDialog | None = None
         self._find_matches: list[DocumentMatch] = []
         self._find_cursor: int = -1
+        self._multi_selected_items: list[tuple[str, str]] = []
 
         self.setWindowTitle("HandWrite Studio — Full-Page Editable Document Editor")
         self.resize(1160, 840)
@@ -367,6 +370,7 @@ class FullPagePreviewWindow(QWidget):
         self.canvas = StrokePreviewWidget(scroll_sized=True)
         self.canvas.set_theme_name(container.config.theme)
         self.canvas.element_selected.connect(self._on_element_selected)
+        self.canvas.multi_selection_changed.connect(self._on_multi_selection_changed)
         self.canvas.table_cell_selected.connect(lambda _t, _r, _c: self._update_info_label())
         self.canvas.text_moved.connect(self._on_text_moved)
         self.canvas.table_moved.connect(self._on_table_moved)
@@ -770,7 +774,13 @@ class FullPagePreviewWindow(QWidget):
         self.refresh_from_state()
 
     def _on_external_selection(self, page_idx: int, kind: str, eid: str) -> None:
-        self.canvas.set_selection(kind, eid)
+        self.canvas.set_selection(kind, eid, preserve_multi=True)
+        self._update_info_label()
+
+    def _on_multi_selection_changed(self, items: list) -> None:
+        self._multi_selected_items = [
+            (str(pair[0]), str(pair[1])) for pair in items if isinstance(pair, (tuple, list)) and len(pair) == 2
+        ]
         self._update_info_label()
 
     def _on_element_selected(self, kind: str, eid: str) -> None:
@@ -1484,12 +1494,47 @@ class FullPagePreviewWindow(QWidget):
         res = move_diagram_between_pages(st, src_idx, dest_idx, diagram_id, machine=st.active_machine)
         self._handle_result(res)
 
+    def _authoritative_selected_items(self) -> list[tuple[str, str]]:
+        """Single authoritative selection source shared by Delete and Move Prev/Next."""
+        items = list(dict.fromkeys((k, eid) for k, eid in self._multi_selected_items if k and eid))
+        if not items:
+            items = list(dict.fromkeys((k, eid) for k, eid in self.canvas.selected_items() if k and eid))
+        if not items:
+            st = self.container.active_state
+            if st.selected_element_kind and st.selected_element_id:
+                items = [(st.selected_element_kind, st.selected_element_id)]
+        return items
+
+    def _clear_all_selection_state(self) -> None:
+        st = self.container.active_state
+        self._multi_selected_items = []
+        st.selected_element_kind = ""
+        st.selected_element_id = ""
+        self.canvas.set_multi_selection([])
+
     def _transfer_selected(self, dest_idx: int, *, create_if_missing: bool = False) -> None:
         st = self.container.active_state
-        kind, eid = st.selected_element_kind, st.selected_element_id
-        if not (kind and eid):
+        items = self._authoritative_selected_items()
+        if not items:
             return
         src_idx = st.selected_page_index
+        text_ids = list(dict.fromkeys(eid for k, eid in items if k == "text" and eid))
+        if len(text_ids) > 1:
+            res = move_text_blocks_between_pages(
+                st,
+                src_idx,
+                dest_idx,
+                text_ids,
+                create_if_missing=create_if_missing,
+                machine=st.active_machine,
+            )
+            if res.ok:
+                self._clear_all_selection_state()
+            self._handle_result(res)
+            return
+        kind, eid = items[0]
+        if not (kind and eid):
+            return
         res = move_element_between_pages(
             st,
             src_idx,
@@ -1516,6 +1561,8 @@ class FullPagePreviewWindow(QWidget):
             elif action == "move_another":
                 self._prompt_move_selected()
             return
+        if res.ok:
+            self._clear_all_selection_state()
         self._handle_result(res)
 
     def _move_selected_prev(self) -> None:
@@ -1585,21 +1632,31 @@ class FullPagePreviewWindow(QWidget):
 
     def delete_selected(self) -> None:
         st = self.container.active_state
-        if not (st.selected_element_kind and st.selected_element_id):
+        items = self._authoritative_selected_items()
+        if not items:
             return
+        if len(items) > 1:
+            if not confirm_destructive_action(
+                self,
+                "Delete Elements",
+                f"Delete all {len(items)} selected elements from Page {st.selected_page_index + 1}?",
+            ):
+                return
+            res = delete_elements(st, st.selected_page_index, items, machine=st.active_machine)
+            if res.ok:
+                self._clear_all_selection_state()
+            self._handle_result(res)
+            return
+        kind, eid = items[0]
         if not confirm_destructive_action(
             self,
             "Delete Element",
-            f"Delete selected {st.selected_element_kind} element '{st.selected_element_id}' from Page {st.selected_page_index + 1}?",
+            f"Delete selected {kind} element '{eid}' from Page {st.selected_page_index + 1}?",
         ):
             return
-        res = delete_element(
-            st,
-            st.selected_page_index,
-            st.selected_element_kind,
-            st.selected_element_id,
-            machine=st.active_machine,
-        )
+        res = delete_element(st, st.selected_page_index, kind, eid, machine=st.active_machine)
+        if res.ok:
+            self._clear_all_selection_state()
         self._handle_result(res)
 
     def showEvent(self, event) -> None:

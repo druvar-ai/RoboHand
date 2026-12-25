@@ -70,10 +70,33 @@ def _page_printable_bounds(pg: DrawingPage) -> tuple[float, float, float, float]
     )
 
 
-def _snapshot_state(state: "ActiveProjectState") -> dict[str, Any] | None:
+def _snapshot_state(
+    state: "ActiveProjectState",
+    *,
+    page_indices: list[int] | tuple[int, ...] | None = None,
+) -> dict[str, Any] | None:
     doc = ensure_drawing_document(state)
     if doc is None:
         return None
+    if page_indices is not None:
+        valid = sorted({int(i) for i in page_indices if 0 <= int(i) < len(doc.pages)})
+        if valid:
+            return {
+                "scope": "pages",
+                "page_count": len(doc.pages),
+                "pages": {
+                    str(i): doc.pages[i].model_dump(
+                        mode="json",
+                        exclude={"handwriting_strokes", "diagram_strokes"},
+                    )
+                    for i in valid
+                },
+                "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
+                "document_text": state.document_text,
+                "selected_page_index": int(state.selected_page_index),
+                "selected_element_kind": str(state.selected_element_kind),
+                "selected_element_id": str(state.selected_element_id),
+            }
     return {
         "drawing_document": doc.model_dump(mode="json"),
         "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
@@ -85,11 +108,22 @@ def _snapshot_state(state: "ActiveProjectState") -> dict[str, Any] | None:
 
 
 def _restore_snapshot(state: "ActiveProjectState", snap: dict[str, Any]) -> None:
-    doc = DrawingDocument.model_validate(snap["drawing_document"])
-    for i, pg in enumerate(doc.pages):
-        pg.page_index = i
-        pg.sync_flat_strokes()
-    state.drawing_document = doc
+    if snap.get("scope") == "pages" and state.drawing_document is not None:
+        doc = state.drawing_document
+        for key, pg_data in (snap.get("pages") or {}).items():
+            idx = int(key)
+            if 0 <= idx < len(doc.pages):
+                restored_pg = DrawingPage.model_validate(pg_data)
+                restored_pg.page_index = idx
+                restored_pg.sync_flat_strokes()
+                doc.pages[idx] = restored_pg
+    else:
+        doc = DrawingDocument.model_validate(snap["drawing_document"])
+        for i, pg in enumerate(doc.pages):
+            pg.page_index = i
+            pg.sync_flat_strokes()
+        state.drawing_document = doc
+
     state.detected_diagrams = [
         DetectedDiagram.model_validate(d) for d in snap.get("detected_diagrams", [])
     ]
@@ -115,8 +149,12 @@ def _restore_snapshot(state: "ActiveProjectState", snap: dict[str, Any]) -> None
     state.mark_gcode_outdated("Document geometry changed (Undo/Redo).")
 
 
-def _push_undo(state: "ActiveProjectState") -> None:
-    snap = _snapshot_state(state)
+def _push_undo(
+    state: "ActiveProjectState",
+    *,
+    page_indices: list[int] | tuple[int, ...] | None = None,
+) -> None:
+    snap = _snapshot_state(state, page_indices=page_indices)
     if snap is not None:
         state.editor_undo_stack.append(snap)
         if len(state.editor_undo_stack) > MAX_UNDO_HISTORY:
@@ -210,9 +248,14 @@ def _recompute_post_edit_warnings(
     if doc is None or not (0 <= page_index < len(doc.pages)):
         return []
     warnings = detect_page_overlaps(doc.pages[page_index])
-    if machine is not None and state.trajectories is not None:
+    if machine is not None and state.trajectories is not None and 0 <= page_index < len(state.trajectories.pages):
+        single_page_traj = type(state.trajectories)(
+            pages=[state.trajectories.pages[page_index]],
+            seed=state.trajectories.seed,
+            profile_name=state.trajectories.profile_name,
+        )
         plan = build_multipass_plan(
-            state.trajectories,
+            single_page_traj,
             machine,
             orientation=state.page_config.orientation,
         )
@@ -250,7 +293,7 @@ def move_text_block(
     if abs(eff_dx) < 1e-4 and abs(eff_dy) < 1e-4:
         return DocumentEditResult(ok=False, message="Text block already at boundary or unchanged.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     pg.text_blocks[idx] = tb.translated(eff_dx, eff_dy)
     pg.sync_flat_strokes()
     state.selected_page_index = page_index
@@ -298,7 +341,7 @@ def move_diagram_block(
     if abs(eff_dx) < 1e-4 and abs(eff_dy) < 1e-4:
         return DocumentEditResult(ok=False, message="Diagram position unchanged or at margin limit.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     pg.diagram_blocks[idx] = db.translated(eff_dx, eff_dy)
     pg.sync_flat_strokes()
     for det in state.detected_diagrams:
@@ -354,7 +397,7 @@ def resize_diagram_block(
     if abs(clamped_w - old_w) < 0.05:
         return DocumentEditResult(ok=False, message="Diagram size unchanged or constrained by margins.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     scale_ratio = clamped_w / old_w
     resized = db.resized_proportionally(clamped_w)
     pg.diagram_blocks[idx] = resized
@@ -733,14 +776,113 @@ def delete_element(
     )
 
 
+def delete_elements(
+    state: "ActiveProjectState",
+    page_index: int,
+    items: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Atomically delete one or more selected elements from a page in ONE transaction.
+
+    Validates all targets before mutating so a partial failure never leaves the document
+    corrupted. Removes each target exactly once, preserves relative order of all remaining
+    elements, synchronizes flat strokes & trajectories once, and pushes one undo snapshot.
+    """
+    doc = ensure_drawing_document(state)
+    if doc is None or not (0 <= page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="No active document page to edit.")
+
+    unique_items = list(dict.fromkeys((str(k), str(eid)) for k, eid in items if k and eid))
+    if not unique_items:
+        return DocumentEditResult(ok=False, message="No elements selected.")
+
+    pg = doc.pages[page_index]
+    by_kind: dict[str, set[str]] = {}
+    for kind, eid in unique_items:
+        by_kind.setdefault(kind, set()).add(eid)
+
+    def _exists(kind: str, eid: str) -> bool:
+        return (
+            (kind == "text" and any(tb.id == eid for tb in pg.text_blocks))
+            or (kind == "table" and any(tbl.table_id == eid for tbl in getattr(pg, "table_blocks", [])))
+            or (kind == "diagram" and any(db.diagram_id == eid for db in pg.diagram_blocks))
+            or (kind == "image" and any(im.image_id == eid for im in getattr(pg, "image_blocks", [])))
+            or (kind == "separator" and any(sp.id == eid for sp in getattr(pg, "separator_blocks", [])))
+            or (kind == "reserved" and any(rr.diagram_id == eid for rr in pg.reserved_regions))
+        )
+
+    missing = [f"{k}:{eid}" for k, eid in unique_items if not _exists(k, eid)]
+    if missing:
+        return DocumentEditResult(
+            ok=False,
+            message=f"Selected element(s) not found on Page {page_index + 1}: {', '.join(missing)}.",
+        )
+
+    _push_undo(state)
+    if "text" in by_kind:
+        drop = by_kind["text"]
+        pg.text_blocks = [tb for tb in pg.text_blocks if tb.id not in drop]
+    if "table" in by_kind:
+        drop = by_kind["table"]
+        pg.table_blocks = [tbl for tbl in pg.table_blocks if tbl.table_id not in drop]
+    if "diagram" in by_kind:
+        drop = by_kind["diagram"]
+        pg.diagram_blocks = [db for db in pg.diagram_blocks if db.diagram_id not in drop]
+        for det in state.detected_diagrams:
+            if det.id in drop:
+                det.inclusion_choice = "exclude_reflow"
+    if "image" in by_kind:
+        drop = by_kind["image"]
+        pg.image_blocks = [im for im in getattr(pg, "image_blocks", []) if im.image_id not in drop]
+    if "separator" in by_kind:
+        drop = by_kind["separator"]
+        pg.separator_blocks = [sp for sp in getattr(pg, "separator_blocks", []) if sp.id not in drop]
+    if "reserved" in by_kind:
+        drop = by_kind["reserved"]
+        pg.reserved_regions = [rr for rr in pg.reserved_regions if rr.diagram_id not in drop]
+
+    pg.sync_flat_strokes()
+    new_idx = page_index
+    if (
+        len(doc.pages) > 1
+        and not pg.text_blocks
+        and not getattr(pg, "table_blocks", [])
+        and not pg.diagram_blocks
+        and not getattr(pg, "image_blocks", [])
+        and not getattr(pg, "separator_blocks", [])
+        and not pg.reserved_regions
+    ):
+        doc.pages.pop(page_index)
+        for i, p in enumerate(doc.pages):
+            p.page_index = i
+        new_idx = min(page_index, len(doc.pages) - 1)
+
+    state.document_text = "\f".join(p.text_content for p in doc.pages)
+    return _sync_state_after_edit(
+        state,
+        doc,
+        page_index=new_idx,
+        kind="",
+        element_id="",
+        reason=f"Deleted {len(unique_items)} element(s) from Page {page_index + 1}.",
+        machine=machine,
+    )
+
+
 def undo_edit(state: "ActiveProjectState") -> DocumentEditResult:
     """Undo the most recent document geometry edit."""
     if not state.editor_undo_stack:
         return DocumentEditResult(ok=False, message="Nothing to undo.")
-    current_snap = _snapshot_state(state)
+    prev_snap = state.editor_undo_stack.pop()
+    scoped_pages = (
+        [int(k) for k in (prev_snap.get("pages") or {}).keys()]
+        if prev_snap.get("scope") == "pages"
+        else None
+    )
+    current_snap = _snapshot_state(state, page_indices=scoped_pages)
     if current_snap is not None:
         state.editor_redo_stack.append(current_snap)
-    prev_snap = state.editor_undo_stack.pop()
     _restore_snapshot(state, prev_snap)
     return DocumentEditResult(
         ok=True,
@@ -753,10 +895,15 @@ def redo_edit(state: "ActiveProjectState") -> DocumentEditResult:
     """Redo the most recently undone document geometry edit."""
     if not state.editor_redo_stack:
         return DocumentEditResult(ok=False, message="Nothing to redo.")
-    current_snap = _snapshot_state(state)
+    next_snap = state.editor_redo_stack.pop()
+    scoped_pages = (
+        [int(k) for k in (next_snap.get("pages") or {}).keys()]
+        if next_snap.get("scope") == "pages"
+        else None
+    )
+    current_snap = _snapshot_state(state, page_indices=scoped_pages)
     if current_snap is not None:
         state.editor_undo_stack.append(current_snap)
-    next_snap = state.editor_redo_stack.pop()
     _restore_snapshot(state, next_snap)
     return DocumentEditResult(
         ok=True,
@@ -822,7 +969,7 @@ def move_table_block(
     if abs(eff_dx) < 1e-4 and abs(eff_dy) < 1e-4:
         return DocumentEditResult(ok=False, message="Table already at page boundary or unchanged.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     pg.table_blocks[idx] = tbl.translated(eff_dx, eff_dy)
     pg.sync_flat_strokes()
     state.selected_page_index = page_index
@@ -919,7 +1066,7 @@ def update_table_structure(
     if idx < 0:
         return DocumentEditResult(ok=False, message=f"Table '{updated_table.table_id}' not found.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     synth = TableSynthesizer(synthesizer or HandwritingSynthesizer())
     profile = state.active_profile or HandwritingProfile(name="Default Parametric Style")
     cfg = SynthesisConfig.from_page_config(state.page_config, base=state.synthesis_config)
@@ -1085,6 +1232,124 @@ def move_text_between_pages(
     return DocumentEditResult(
         ok=True,
         message=f"Moved text block '{block_id}' to Page {final_dest_index + 1} at ({px:.1f}, {py:.1f}) mm.",
+        warnings=warnings,
+        new_page_index=final_dest_index,
+    )
+
+
+def move_text_blocks_between_pages(
+    state: "ActiveProjectState",
+    src_page_index: int,
+    dest_page_index: int,
+    block_ids: list[str] | tuple[str, ...],
+    *,
+    create_if_missing: bool = False,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Batch-move multiple text blocks/lines to another page in ONE atomic transaction.
+
+    Preserves each block's text, strokes, formatting/style, ID, and relative spacing/offsets,
+    synchronizes the document once, and records a single undo/redo snapshot.
+    """
+    doc = ensure_drawing_document(state)
+    if doc is None:
+        return DocumentEditResult(ok=False, message="No active document loaded.")
+    if not (0 <= src_page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="Invalid source page index.")
+    creating_new = create_if_missing and dest_page_index == len(doc.pages)
+    if not creating_new and not (0 <= dest_page_index < len(doc.pages)):
+        if dest_page_index < 0:
+            return DocumentEditResult(ok=False, message="Selected items are already on Page 1.")
+        return DocumentEditResult(ok=False, message="Destination page is beyond the end of the document.")
+    if src_page_index == dest_page_index:
+        return DocumentEditResult(ok=False, message="Source and destination pages are the same.")
+
+    unique_ids = list(dict.fromkeys(bid for bid in block_ids if bid))
+    if not unique_ids:
+        return DocumentEditResult(ok=False, message="No text blocks selected.")
+
+    src_page = doc.pages[src_page_index]
+    id_set = set(unique_ids)
+    selected_indices = [i for i, tb in enumerate(src_page.text_blocks) if tb.id in id_set]
+    if len(selected_indices) != len(id_set):
+        found_ids = {src_page.text_blocks[i].id for i in selected_indices}
+        missing = [bid for bid in unique_ids if bid not in found_ids]
+        return DocumentEditResult(
+            ok=False,
+            message=f"Selected text block(s) not found on Page {src_page_index + 1}: {', '.join(missing)}.",
+        )
+
+    selected_blocks = [src_page.text_blocks[i] for i in selected_indices]
+    ux0 = min(tb.bbox_mm.x0 for tb in selected_blocks)
+    uy0 = min(tb.bbox_mm.y0 for tb in selected_blocks)
+    ux1 = max(tb.bbox_mm.x1 for tb in selected_blocks)
+    uy1 = max(tb.bbox_mm.y1 for tb in selected_blocks)
+    group_w = max(1.0, ux1 - ux0)
+    group_h = max(1.0, uy1 - uy0)
+
+    dest_page = _create_blank_page_from_config(state, doc) if creating_new else doc.pages[dest_page_index]
+    pref_x = max(dest_page.margin_left_mm, ux0)
+    slot = _find_non_overlapping_slot(
+        dest_page,
+        group_w,
+        group_h,
+        pref_x,
+        None,
+        align_to_ruled=True,
+        allow_minor_margin_overhang=True,
+    )
+    if slot is None:
+        return _overflow_result(
+            dest_page,
+            dest_page_index,
+            f"{len(selected_blocks)} text block(s)",
+            unique_ids[0],
+            group_w,
+            group_h,
+            can_shrink=False,
+        )
+
+    src_will_be_empty = (
+        len(src_page.text_blocks) == len(selected_blocks)
+        and not src_page.diagram_blocks
+        and not getattr(src_page, "table_blocks", [])
+        and not getattr(src_page, "image_blocks", [])
+        and not getattr(src_page, "separator_blocks", [])
+        and not src_page.reserved_regions
+    )
+    if creating_new or src_will_be_empty:
+        _push_undo(state)
+    else:
+        _push_undo(state, page_indices=[src_page_index, dest_page_index])
+
+    if creating_new:
+        doc.pages.append(dest_page)
+
+    px, py = slot
+    dx = px - ux0
+    dy = py - uy0
+    moved_blocks = [tb.translated(dx, dy) for tb in selected_blocks]
+
+    src_page.text_blocks = [tb for tb in src_page.text_blocks if tb.id not in id_set]
+    dest_page.text_blocks.extend(moved_blocks)
+    src_page.sync_flat_strokes()
+    dest_page.sync_flat_strokes()
+
+    final_dest_index = _cleanup_empty_src_page(doc, src_page_index, dest_page_index)
+
+    state.selected_page_index = final_dest_index
+    state.selected_element_kind = "text"
+    state.selected_element_id = moved_blocks[0].id
+    state.document_text = "\f".join(pg.text_content for pg in doc.pages)
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(
+        f"Moved {len(moved_blocks)} text block(s) to Page {final_dest_index + 1}."
+    )
+    warnings = _recompute_post_edit_warnings(state, final_dest_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Moved {len(moved_blocks)} text block(s) to Page {final_dest_index + 1}.",
         warnings=warnings,
         new_page_index=final_dest_index,
     )
@@ -1703,7 +1968,7 @@ def reorder_page_element(
     if idx < 0 or not (0 <= target < len(items)):
         return DocumentEditResult(ok=False, message="Element is already at list boundary.")
 
-    _push_undo(state)
+    _push_undo(state, page_indices=[page_index])
     items[idx], items[target] = items[target], items[idx]
     pg.sync_flat_strokes()
     state.trajectories = doc.to_document_trajectories()
@@ -1798,3 +2063,152 @@ def insert_library_diagram_into_page(
         warnings=warnings,
         new_page_index=idx,
     )
+
+
+def _reindex_document_pages(doc: DrawingDocument) -> None:
+    """Re-index page numbers consistently across DrawingDocument without regenerating handwriting."""
+    for new_idx, pg in enumerate(doc.pages):
+        pg.page_index = new_idx
+        for tb in getattr(pg, "text_blocks", []):
+            if hasattr(tb, "page_index"):
+                tb.page_index = new_idx
+        for db in getattr(pg, "diagram_blocks", []):
+            if hasattr(db, "page_index"):
+                db.page_index = new_idx
+        for tbl in getattr(pg, "table_blocks", []):
+            if hasattr(tbl, "page_index"):
+                tbl.page_index = new_idx
+
+
+def _sync_trajectories_pages_order(
+    state: ProjectWorkspaceState,
+    doc: DrawingDocument,
+    index_mapping: list[int],
+) -> None:
+    """Reorder/drop existing PageTrajectories in lockstep with DrawingDocument without re-synthesis."""
+    if state.trajectories is not None and len(state.trajectories.pages) >= len(index_mapping):
+        old_pages = state.trajectories.pages
+        if all(0 <= old_i < len(old_pages) for old_i in index_mapping):
+            reordered = []
+            for new_idx, old_i in enumerate(index_mapping):
+                tpage = old_pages[old_i]
+                tpage.page_index = new_idx
+                reordered.append(tpage)
+            state.trajectories.pages = reordered
+            return
+    state.trajectories = doc.to_document_trajectories()
+
+
+def delete_page(
+    state: ProjectWorkspaceState,
+    page_index: int,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Delete an entire page and re-index remaining pages safely (never leaves 0 pages)."""
+    doc = ensure_drawing_document(state)
+    if doc is None or not doc.pages:
+        return DocumentEditResult(ok=False, message="No pages available to delete.")
+    total = len(doc.pages)
+    if not (0 <= page_index < total):
+        return DocumentEditResult(
+            ok=False,
+            message=f"Invalid page number {page_index + 1}. Valid range is 1 to {total}.",
+        )
+    if total <= 1:
+        return DocumentEditResult(
+            ok=False,
+            message="Cannot delete the only remaining page in the document.",
+        )
+
+    _push_undo(state)
+    removed = doc.pages.pop(page_index)
+    old_indices = [i for i in range(total) if i != page_index]
+    _reindex_document_pages(doc)
+    _sync_trajectories_pages_order(state, doc, old_indices)
+
+    new_sel = min(page_index, len(doc.pages) - 1)
+    state.selected_page_index = new_sel
+    state.selected_element_kind = ""
+    state.selected_element_id = ""
+    state.dirty = True
+    state.mark_gcode_outdated(f"Deleted Page {page_index + 1}.")
+    warnings = _recompute_post_edit_warnings(state, new_sel, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Deleted Page {page_index + 1} ({len(removed.text_blocks)} text block(s)). Now viewing Page {new_sel + 1} of {len(doc.pages)}.",
+        warnings=warnings,
+        new_page_index=new_sel,
+    )
+
+
+def move_page(
+    state: ProjectWorkspaceState,
+    src_index: int,
+    dest_index: int,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move an entire page from src_index to dest_index preserving all content & strokes without re-synthesis."""
+    doc = ensure_drawing_document(state)
+    if doc is None or not doc.pages:
+        return DocumentEditResult(ok=False, message="No pages available to reorder.")
+    total = len(doc.pages)
+    if not (0 <= src_index < total):
+        return DocumentEditResult(
+            ok=False,
+            message=f"Source page {src_index + 1} is out of range (1..{total}).",
+        )
+    if not (0 <= dest_index < total):
+        return DocumentEditResult(
+            ok=False,
+            message=f"Destination page {dest_index + 1} is out of range (1..{total}).",
+        )
+    if src_index == dest_index:
+        return DocumentEditResult(
+            ok=False,
+            message=f"Page {src_index + 1} is already at position {dest_index + 1}.",
+        )
+
+    _push_undo(state)
+    order = list(range(total))
+    moved_old_idx = order.pop(src_index)
+    order.insert(dest_index, moved_old_idx)
+
+    moved_page = doc.pages.pop(src_index)
+    doc.pages.insert(dest_index, moved_page)
+    _reindex_document_pages(doc)
+    _sync_trajectories_pages_order(state, doc, order)
+
+    state.selected_page_index = dest_index
+    state.selected_element_kind = ""
+    state.selected_element_id = ""
+    state.dirty = True
+    state.mark_gcode_outdated(f"Moved Page {src_index + 1} to position {dest_index + 1}.")
+    warnings = _recompute_post_edit_warnings(state, dest_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Moved Page {src_index + 1} to Page {dest_index + 1} of {total}.",
+        warnings=warnings,
+        new_page_index=dest_index,
+    )
+
+
+def move_page_forward(
+    state: ProjectWorkspaceState,
+    page_index: int,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move the specified page one position forward (toward the end of the document)."""
+    return move_page(state, page_index, page_index + 1, machine=machine)
+
+
+def move_page_backward(
+    state: ProjectWorkspaceState,
+    page_index: int,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Move the specified page one position backward (toward the start of the document)."""
+    return move_page(state, page_index, page_index - 1, machine=machine)

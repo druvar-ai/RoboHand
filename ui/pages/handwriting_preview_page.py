@@ -36,6 +36,8 @@ from core.diagram.diagram_models import DetectedDiagram
 from core.document.editor_session import (
     DocumentEditResult,
     delete_element,
+    delete_elements,
+    delete_page,
     detect_page_overlaps,
     duplicate_element,
     edit_text_block_content,
@@ -44,9 +46,13 @@ from core.document.editor_session import (
     move_diagram_between_pages,
     move_diagram_block,
     move_element_between_pages,
+    move_page,
+    move_page_backward,
+    move_page_forward,
     move_table_between_pages,
     move_table_block,
     move_text_block,
+    move_text_blocks_between_pages,
     redo_edit,
     reorder_page_element,
     resize_diagram_block,
@@ -256,6 +262,47 @@ class HandwritingPreviewPage(BasePage):
         transfer_btn_row.addStretch()
         info_grid.addLayout(transfer_btn_row, 5, 0, 1, 2)
 
+        # Page-level Management Row (strictly separate from line-level transfer)
+        page_mgmt_row = QHBoxLayout()
+        page_mgmt_row.setSpacing(6)
+        page_mgmt_lbl = QLabel("Page:")
+        page_mgmt_lbl.setStyleSheet("font-weight: 600;")
+        self.btn_page_move_back = QPushButton("Move Page ←")
+        self.btn_page_move_back.setProperty("secondary", True)
+        self.btn_page_move_back.setToolTip("Move the entire current page one position backward")
+        self.btn_page_move_back.clicked.connect(self.move_current_page_backward)
+
+        self.btn_page_move_fwd = QPushButton("Move Page →")
+        self.btn_page_move_fwd.setProperty("secondary", True)
+        self.btn_page_move_fwd.setToolTip("Move the entire current page one position forward")
+        self.btn_page_move_fwd.clicked.connect(self.move_current_page_forward)
+
+        self.page_move_target_spin = QSpinBox()
+        self.page_move_target_spin.setRange(1, 1)
+        self.page_move_target_spin.setPrefix("To #")
+        self.page_move_target_spin.setToolTip("Destination 1-based page number")
+        self.btn_page_move_go = QPushButton("Reorder")
+        self.btn_page_move_go.setProperty("secondary", True)
+        self.btn_page_move_go.setToolTip("Move the entire current page to the specified page number")
+        self.btn_page_move_go.clicked.connect(self._move_current_page_to_spin)
+
+        self.btn_delete_page = QPushButton("Delete Page")
+        self.btn_delete_page.setProperty("danger", True)
+        self.btn_delete_page.setToolTip("Delete the entire current page (requires confirmation)")
+        self.btn_delete_page.clicked.connect(lambda: self.delete_current_page(confirm=True))
+
+        for w in (
+            page_mgmt_lbl,
+            self.btn_page_move_back,
+            self.btn_page_move_fwd,
+            self.page_move_target_spin,
+            self.btn_page_move_go,
+            self.btn_delete_page,
+        ):
+            page_mgmt_row.addWidget(w)
+        page_mgmt_row.addStretch()
+        info_grid.addLayout(page_mgmt_row, 6, 0, 1, 2)
+
         # Categorized Final Review Element Explorer (Paragraphs, Numbered Lists, Tables, Diagrams, Reserved)
         cat_hdr = QHBoxLayout()
         cat_hdr.addWidget(QLabel("Element Category:"))
@@ -396,6 +443,8 @@ class HandwritingPreviewPage(BasePage):
         self.preview_widget.setMinimumSize(460, 420)
         self.preview_widget.set_theme_name(container.config.theme)
         self.preview_widget.element_selected.connect(self._on_canvas_element_selected)
+        self.preview_widget.multi_selection_changed.connect(self._on_canvas_multi_selection_changed)
+        self._multi_selected_items: list[tuple[str, str]] = []
         self.preview_widget.text_moved.connect(self._on_canvas_text_moved)
         self.preview_widget.table_moved.connect(self._on_canvas_table_moved)
         self.preview_widget.table_resized.connect(self._on_canvas_table_resized)
@@ -990,15 +1039,56 @@ class HandwritingPreviewPage(BasePage):
             self._prompt_move_element_page()
         return res
 
+    def _on_canvas_multi_selection_changed(self, items: list) -> None:
+        self._multi_selected_items = [
+            (str(pair[0]), str(pair[1])) for pair in items if isinstance(pair, (tuple, list)) and len(pair) == 2
+        ]
+
+    def _authoritative_selected_items(self) -> list[tuple[str, str]]:
+        """Single authoritative selection source shared by Delete and Move Prev/Next."""
+        items = list(dict.fromkeys((k, eid) for k, eid in self._multi_selected_items if k and eid))
+        if not items:
+            canvas_items = self.preview_widget.selected_items()
+            items = list(dict.fromkeys((k, eid) for k, eid in canvas_items if k and eid))
+        if not items:
+            st = self.container.active_state
+            if st.selected_element_kind and st.selected_element_id:
+                items = [(st.selected_element_kind, st.selected_element_id)]
+        return items
+
+    def _clear_all_selection_state(self) -> None:
+        st = self.container.active_state
+        self._multi_selected_items = []
+        st.selected_element_kind = ""
+        st.selected_element_id = ""
+        self.preview_widget.set_multi_selection([])
+
+    def _selected_text_block_ids(self) -> list[str]:
+        return list(dict.fromkeys(eid for kind, eid in self._authoritative_selected_items() if kind == "text" and eid))
+
     def move_selected_to_previous_page(self, *, interactive: bool = True) -> DocumentEditResult:
         st = self.container.active_state
         doc = ensure_drawing_document(st)
-        if doc is None or not (st.selected_element_kind and st.selected_element_id):
+        text_ids = self._selected_text_block_ids()
+        if doc is None or (len(text_ids) <= 1 and not (st.selected_element_kind and st.selected_element_id)):
             return DocumentEditResult(ok=False, message="No element selected.")
         if st.selected_page_index <= 0:
-            res = DocumentEditResult(ok=False, message="Selected element is already on Page 1.")
+            res = DocumentEditResult(ok=False, message="Selected element(s) are already on Page 1.")
             if interactive:
                 self._apply_edit_result(res)
+            return res
+        if len(text_ids) > 1:
+            res = move_text_blocks_between_pages(
+                st,
+                st.selected_page_index,
+                st.selected_page_index - 1,
+                text_ids,
+                create_if_missing=False,
+                machine=st.active_machine,
+            )
+            if res.ok:
+                self._clear_all_selection_state()
+            self._apply_edit_result(res, show_dialog=interactive)
             return res
         return self._execute_element_page_transfer(
             st.selected_page_index,
@@ -1012,23 +1102,38 @@ class HandwritingPreviewPage(BasePage):
     def move_selected_to_next_page(self, *, interactive: bool = True) -> DocumentEditResult:
         st = self.container.active_state
         doc = ensure_drawing_document(st)
-        if doc is None or not (st.selected_element_kind and st.selected_element_id):
+        text_ids = self._selected_text_block_ids()
+        if doc is None or (len(text_ids) <= 1 and not (st.selected_element_kind and st.selected_element_id)):
             return DocumentEditResult(ok=False, message="No element selected.")
         dest_idx = st.selected_page_index + 1
         create_new = False
         if dest_idx >= len(doc.pages):
             if interactive:
+                label = f"{len(text_ids)} selected text blocks" if len(text_ids) > 1 else "the selected element"
                 reply = QMessageBox.question(
                     self,
                     "Create New Page",
                     f"Page {dest_idx + 1} does not exist yet.\n\n"
-                    "Create a new page using the current page configuration and move the selected element there?",
+                    f"Create a new page using the current page configuration and move {label} there?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Yes,
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return DocumentEditResult(ok=False, message="Page creation cancelled.")
             create_new = True
+        if len(text_ids) > 1:
+            res = move_text_blocks_between_pages(
+                st,
+                st.selected_page_index,
+                dest_idx,
+                text_ids,
+                create_if_missing=create_new,
+                machine=st.active_machine,
+            )
+            if res.ok:
+                self._clear_all_selection_state()
+            self._apply_edit_result(res, show_dialog=interactive)
+            return res
         return self._execute_element_page_transfer(
             st.selected_page_index,
             dest_idx,
@@ -1267,21 +1372,28 @@ class HandwritingPreviewPage(BasePage):
 
     def delete_selected_element(self, *, confirm: bool = True) -> DocumentEditResult:
         st = self.container.active_state
-        if not (st.selected_element_kind and st.selected_element_id):
+        items = self._authoritative_selected_items()
+        if not items:
             return DocumentEditResult(ok=False, message="No element selected.")
+        if len(items) > 1:
+            prompt = f"Delete all {len(items)} selected elements from Page {st.selected_page_index + 1}?"
+            if confirm and not confirm_destructive_action(self, "Delete Elements", prompt):
+                return DocumentEditResult(ok=False, message="Deletion cancelled.")
+            res = delete_elements(st, st.selected_page_index, items, machine=st.active_machine)
+            if res.ok:
+                self._clear_all_selection_state()
+            self._apply_edit_result(res)
+            return res
+        kind, eid = items[0]
         if confirm and not confirm_destructive_action(
             self,
             "Delete Element",
-            f"Delete selected {st.selected_element_kind} element '{st.selected_element_id}' from Page {st.selected_page_index + 1}?",
+            f"Delete selected {kind} element '{eid}' from Page {st.selected_page_index + 1}?",
         ):
             return DocumentEditResult(ok=False, message="Deletion cancelled.")
-        res = delete_element(
-            st,
-            st.selected_page_index,
-            st.selected_element_kind,
-            st.selected_element_id,
-            machine=st.active_machine,
-        )
+        res = delete_element(st, st.selected_page_index, kind, eid, machine=st.active_machine)
+        if res.ok:
+            self._clear_all_selection_state()
         self._apply_edit_result(res)
         return res
 
@@ -1315,9 +1427,61 @@ class HandwritingPreviewPage(BasePage):
         self._show_page(idx, reset_zoom=False)
 
     def _on_bridge_selection_changed(self, page_idx: int, kind: str, eid: str) -> None:
-        self.preview_widget.set_selection(kind, eid)
+        self.preview_widget.set_selection(kind, eid, preserve_multi=True)
         self._refresh_compact_thumbnail()
         self._refresh_inspector_controls()
+
+    def move_current_page_backward(self) -> DocumentEditResult:
+        st = self.container.active_state
+        res = move_page_backward(st, st.selected_page_index, machine=st.active_machine)
+        if res.ok:
+            self._multi_selected_items = []
+            self.preview_widget.set_multi_selection([])
+        self._apply_edit_result(res)
+        return res
+
+    def move_current_page_forward(self) -> DocumentEditResult:
+        st = self.container.active_state
+        res = move_page_forward(st, st.selected_page_index, machine=st.active_machine)
+        if res.ok:
+            self._multi_selected_items = []
+            self.preview_widget.set_multi_selection([])
+        self._apply_edit_result(res)
+        return res
+
+    def move_current_page_to(self, target_page_number_1based: int) -> DocumentEditResult:
+        st = self.container.active_state
+        res = move_page(st, st.selected_page_index, int(target_page_number_1based) - 1, machine=st.active_machine)
+        if res.ok:
+            self._multi_selected_items = []
+            self.preview_widget.set_multi_selection([])
+        self._apply_edit_result(res)
+        return res
+
+    def _move_current_page_to_spin(self) -> None:
+        self.move_current_page_to(int(self.page_move_target_spin.value()))
+
+    def delete_current_page(self, *, confirm: bool = True) -> DocumentEditResult:
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not doc.pages:
+            return DocumentEditResult(ok=False, message="No pages available to delete.")
+        if len(doc.pages) <= 1:
+            res = DocumentEditResult(ok=False, message="Cannot delete the only remaining page in the document.")
+            self._apply_edit_result(res, show_dialog=confirm)
+            return res
+        if confirm and not confirm_destructive_action(
+            self,
+            "Delete Page",
+            f"Delete entire Page {st.selected_page_index + 1} of {len(doc.pages)} and all of its content?",
+        ):
+            return DocumentEditResult(ok=False, message="Page deletion cancelled.")
+        res = delete_page(st, st.selected_page_index, machine=st.active_machine)
+        if res.ok:
+            self._multi_selected_items = []
+            self.preview_widget.set_multi_selection([])
+        self._apply_edit_result(res)
+        return res
 
     def _on_bridge_page_changed(self, idx: int) -> None:
         traj = self.container.active_state.trajectories
@@ -1340,15 +1504,26 @@ class HandwritingPreviewPage(BasePage):
         doc = st.drawing_document
         self.btn_undo.setEnabled(bool(st.editor_undo_stack))
         self.btn_redo.setEnabled(bool(st.editor_redo_stack))
-        has_sel = bool(st.selected_element_kind and st.selected_element_id)
+        has_sel = bool((st.selected_element_kind and st.selected_element_id) or self._multi_selected_items)
         self.btn_delete_elem.setEnabled(has_sel)
-        self.btn_duplicate_elem.setEnabled(has_sel)
+        self.btn_duplicate_elem.setEnabled(bool(st.selected_element_kind and st.selected_element_id))
         self.btn_edit_elem.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
         self.btn_reorder_up.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
         self.btn_reorder_down.setEnabled(st.selected_element_kind in {"text", "table", "diagram"} and bool(st.selected_element_id))
         self.btn_move_prev.setEnabled(has_sel and doc is not None and st.selected_page_index > 0)
         self.btn_move_next.setEnabled(has_sel and doc is not None)
         self.btn_move_to_page.setEnabled(has_sel and doc is not None)
+
+        page_count = len(doc.pages) if doc is not None else 0
+        self.btn_page_move_back.setEnabled(page_count > 1 and st.selected_page_index > 0)
+        self.btn_page_move_fwd.setEnabled(page_count > 1 and st.selected_page_index < page_count - 1)
+        self.page_move_target_spin.blockSignals(True)
+        self.page_move_target_spin.setRange(1, max(1, page_count))
+        self.page_move_target_spin.setValue(min(max(1, st.selected_page_index + 1), max(1, page_count)))
+        self.page_move_target_spin.blockSignals(False)
+        self.page_move_target_spin.setEnabled(page_count > 1)
+        self.btn_page_move_go.setEnabled(page_count > 1)
+        self.btn_delete_page.setEnabled(page_count > 1)
         self._refresh_element_list()
 
         warn_parts: list[str] = []
@@ -1365,6 +1540,14 @@ class HandwritingPreviewPage(BasePage):
         warn_parts.extend(detect_page_overlaps(dpage))
         self.edit_warn_lbl.setVisible(bool(warn_parts))
         self.edit_warn_lbl.setText(" | ".join(warn_parts))
+
+        if len(self._multi_selected_items) > 1:
+            n_txt = sum(1 for k, _ in self._multi_selected_items if k == "text")
+            self.sel_info_lbl.setText(
+                f"Page {dpage.page_index + 1} | Multi-selected: {len(self._multi_selected_items)} item(s) "
+                f"({n_txt} text line(s)) — use Move to Previous/Next Page to transfer together."
+            )
+            return
 
         kind, eid = st.selected_element_kind, st.selected_element_id
         if kind == "text" and eid:
@@ -1580,8 +1763,13 @@ class HandwritingPreviewPage(BasePage):
         pc = st.page_config
         page_passes = []
         if machine is not None:
-            plan = build_multipass_plan(traj, machine, orientation=pc.orientation)
-            page_passes = [p for p in plan.passes if p.page_index == idx]
+            single_page_traj = type(traj)(
+                pages=[page],
+                seed=traj.seed,
+                profile_name=traj.profile_name,
+            )
+            plan = build_multipass_plan(single_page_traj, machine, orientation=pc.orientation)
+            page_passes = [pp.model_copy(update={"page_index": idx}) for pp in plan.passes]
         self._cur_page_passes = page_passes
 
         self.pass_view_combo.blockSignals(True)

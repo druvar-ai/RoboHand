@@ -133,7 +133,7 @@ class TextEditorPage(BasePage):
         self.writing_speed = QDoubleSpinBox()
         self.writing_speed.setRange(120.0, 12000.0)
         self.writing_speed.setSingleStep(100.0)
-        self.writing_speed.setValue(3000.0)
+        self.writing_speed.setValue(3600.0)
         self.writing_speed.setSuffix(" mm/min")
 
         self.variation = QDoubleSpinBox()

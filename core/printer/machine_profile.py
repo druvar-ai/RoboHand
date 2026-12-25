@@ -109,8 +109,8 @@ class MachineProfile(BaseModel):
     paper_surface: PaperSurfaceCalibration = Field(default_factory=PaperSurfaceCalibration)
 
     # Speeds (mm/min for G-code F parameter) and acceleration limits (mm/s^2)
-    writing_speed_mm_min: float = Field(default=3000.0, gt=60.0, le=12000.0)
-    travel_speed_mm_min: float = Field(default=7200.0, gt=60.0, le=18000.0)
+    writing_speed_mm_min: float = Field(default=3600.0, gt=60.0, le=12000.0)
+    travel_speed_mm_min: float = Field(default=9000.0, gt=60.0, le=18000.0)
     z_speed_mm_min: float = Field(default=1200.0, gt=30.0, le=3000.0)
     max_xy_speed_mm_min: float = Field(default=9000.0, gt=100.0, le=24000.0)
     max_z_speed_mm_min: float = Field(default=1800.0, gt=60.0, le=6000.0)
@@ -375,26 +375,31 @@ class MachineProfile(BaseModel):
         return lines
 
     def with_upgraded_speed_defaults(self) -> "MachineProfile":
-        """Upgrade uncustomized legacy defaults (speeds < v2.3, single-file export v2.4) preserving calibration."""
+        """Upgrade uncustomized legacy defaults (speeds < v2.5, single-file export v2.4) preserving calibration."""
         ver_parts = []
         for part in str(self.profile_version or "0").split("."):
             digits = "".join(ch for ch in part if ch.isdigit())
             ver_parts.append(int(digits) if digits else 0)
         ver_tuple = tuple((ver_parts + [0, 0])[:2])
-        if ver_tuple >= (2, 4):
+        if ver_tuple >= (2, 5):
             return self
-        updates: dict[str, object] = {"profile_version": "2.4"}
+        updates: dict[str, object] = {"profile_version": "2.5"}
         if ver_tuple < (2, 3):
-            if abs(self.writing_speed_mm_min - 1500.0) < 1e-6:
-                updates["writing_speed_mm_min"] = 3000.0
-            if abs(self.travel_speed_mm_min - 3600.0) < 1e-6:
-                updates["travel_speed_mm_min"] = 7200.0
+            if abs(self.writing_speed_mm_min - 1500.0) < 1e-6 and 3600.0 <= self.max_xy_speed_mm_min:
+                updates["writing_speed_mm_min"] = 3600.0
+            if abs(self.travel_speed_mm_min - 3600.0) < 1e-6 and 9000.0 <= self.max_xy_speed_mm_min:
+                updates["travel_speed_mm_min"] = 9000.0
             if abs(self.z_speed_mm_min - 600.0) < 1e-6:
                 updates["z_speed_mm_min"] = 1200.0
             if abs(self.max_accel_xy_mm_s2 - 1500.0) < 1e-6:
                 updates["max_accel_xy_mm_s2"] = 1800.0
             if abs(self.pause_settling_delay_s - 2.0) < 1e-6:
                 updates["pause_settling_delay_s"] = 3.0
+        else:
+            if abs(self.writing_speed_mm_min - 3000.0) < 1e-6 and 3600.0 <= self.max_xy_speed_mm_min:
+                updates["writing_speed_mm_min"] = 3600.0
+            if abs(self.travel_speed_mm_min - 7200.0) < 1e-6 and 9000.0 <= self.max_xy_speed_mm_min:
+                updates["travel_speed_mm_min"] = 9000.0
         if self.pause_command == "SEPARATE_FILES":
             updates["pause_command"] = "SINGLE_FILE"
         return self.model_copy(update=updates)

@@ -160,6 +160,7 @@ class PageThumbnailTile(QFrame):
         self._dg_path = QPainterPath()
         self._pixmap_cache: QPixmap | None = None
         self._pixmap_key: tuple | None = None
+        self._cached_geom_sig: tuple | None = None
 
         self.setAcceptDrops(True)
         self.setMinimumSize(170, 108)
@@ -175,15 +176,34 @@ class PageThumbnailTile(QFrame):
         theme_name: str,
         selected_element_id: str = "",
     ) -> None:
+        geom_sig = (
+            (id(drawing_page.handwriting_strokes), id(drawing_page.diagram_strokes), len(drawing_page.handwriting_strokes), len(drawing_page.diagram_strokes))
+            if drawing_page is not None
+            else (id(page_traj.strokes) if page_traj is not None else 0, len(page_traj.strokes) if page_traj is not None else 0, 0, 0)
+        )
+        geom_changed = geom_sig != self._cached_geom_sig
+        visual_changed = (
+            geom_changed
+            or selected != self._is_selected
+            or theme_name != self._theme_name
+            or (
+                selected_element_id != self._selected_element_id
+                and drawing_page is not None
+                and bool(drawing_page.diagram_blocks)
+            )
+        )
         self._drawing_page = drawing_page
         self._page_traj = page_traj
         self._is_selected = selected
         self._theme_name = theme_name
         self._selected_element_id = selected_element_id
-        self._rev += 1
-        self._hw_path, self._dg_path = _compile_page_paths(page_traj)
-        self._pixmap_cache = None
-        self.update()
+        if geom_changed:
+            self._cached_geom_sig = geom_sig
+            self._hw_path, self._dg_path = _compile_page_paths(page_traj)
+        if visual_changed:
+            self._rev += 1
+            self._pixmap_cache = None
+            self.update()
 
     def _first_diagram_id(self) -> str | None:
         if self._drawing_page is None or not self._drawing_page.diagram_blocks:

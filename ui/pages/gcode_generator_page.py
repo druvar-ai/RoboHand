@@ -115,19 +115,28 @@ class GCodeGeneratorPage(BasePage):
         )
         self.export_btn.clicked.connect(self._export_gcode)
 
-        self.header_actions.setSpacing(6)
-        for btn in (
-            self.gen_btn,
-            self.validate_btn,
-            self.sim_btn,
-            self.compat_btn,
-            self.checkpoint_btn,
-            self.export_btn,
+        action_row_top = QHBoxLayout()
+        action_row_top.setSpacing(8)
+        action_row_bot = QHBoxLayout()
+        action_row_bot.setSpacing(8)
+        for idx_b, btn in enumerate(
+            (
+                self.gen_btn,
+                self.validate_btn,
+                self.sim_btn,
+                self.compat_btn,
+                self.checkpoint_btn,
+                self.export_btn,
+            )
         ):
             btn.setFixedHeight(32)
             btn.setToolTipDuration(15000)
             btn.setStyleSheet("padding: 4px 10px;")
-            self.header_actions.addWidget(btn)
+            (action_row_top if idx_b < 3 else action_row_bot).addWidget(btn)
+        action_row_top.addStretch(1)
+        action_row_bot.addStretch(1)
+        self.root_layout.addLayout(action_row_top)
+        self.root_layout.addLayout(action_row_bot)
 
         self.outdated_banner = QLabel(
             "⚠ Document geometry or settings changed since this G-code was generated. "
@@ -186,7 +195,7 @@ class GCodeGeneratorPage(BasePage):
         self.write_speed_spin.setSingleStep(100.0)
         self.write_speed_spin.setDecimals(0)
         self.write_speed_spin.setSuffix(" mm/min")
-        self.write_speed_spin.setValue(3000.0)
+        self.write_speed_spin.setValue(3600.0)
         self.write_speed_spin.setToolTip("Configured handwriting speed (F feedrate during pen-down moves).")
         self.write_speed_spin.valueChanged.connect(lambda _v: setattr(self, "_user_edited_speeds", True))
 
@@ -195,7 +204,7 @@ class GCodeGeneratorPage(BasePage):
         self.travel_speed_spin.setSingleStep(200.0)
         self.travel_speed_spin.setDecimals(0)
         self.travel_speed_spin.setSuffix(" mm/min")
-        self.travel_speed_spin.setValue(7200.0)
+        self.travel_speed_spin.setValue(9000.0)
         self.travel_speed_spin.setToolTip("Configured non-writing rapid travel speed (F feedrate during G0 moves).")
         self.travel_speed_spin.valueChanged.connect(lambda _v: setattr(self, "_user_edited_speeds", True))
 

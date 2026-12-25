@@ -229,8 +229,8 @@ class PrinterConfigPage(BasePage):
         self.safe_travel_lift = self._spin(2.0, 80.0, 12.0, " mm")
         self.writing_pressure_offset = self._spin(-3.0, 3.0, 0.0, " mm", decimals=2, step=0.05)
         self.cb_vertical_offset_verified = QCheckBox("One-time 10 mm pen-to-nozzle Z offset physically verified")
-        self.write_speed = self._spin(60, 12000, 3000, " mm/min", decimals=0, step=100)
-        self.travel_speed = self._spin(60, 18000, 7200, " mm/min", decimals=0, step=100)
+        self.write_speed = self._spin(60, 12000, 3600, " mm/min", decimals=0, step=100)
+        self.travel_speed = self._spin(60, 18000, 9000, " mm/min", decimals=0, step=100)
         self.z_speed = self._spin(30, 3000, 1200, " mm/min", decimals=0, step=50)
         self.max_accel_xy = self._spin(50, 10000, 1800, " mm/s²", decimals=0, step=100)
 

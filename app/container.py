@@ -8,6 +8,7 @@ from pathlib import Path
 from app.config import AppConfig, bundled_resources_root
 from app.logging_config import configure_logging
 from app.project_manager import ActiveProjectState, ProjectManager
+from core.compute.device import ComputeDeviceInfo, detect_compute_device
 from core.diagram.diagram_detector import PDFDiagramDetector
 from core.diagram.diagram_layout import DocumentLayoutEngine
 from core.diagram.diagram_vectorizer import DiagramVectorizer
@@ -51,12 +52,18 @@ class ServiceContainer:
             max_upload_bytes=self.config.max_upload_bytes,
             max_chars=self.config.max_document_chars,
             tesseract_cmd=self.config.tesseract_cmd,
+            ocr_model_id=self.config.handwriting_ocr_model,
+            ocr_cache_dir=self.config.handwriting_ocr_cache_dir,
         )
         self.preprocessor = SamplePreprocessor()
         self.red_ink_remover = RedInkRemover()
         self.segmenter = HandwritingSegmenter()
         self.feature_extractor = HandwritingFeatureExtractor()
-        self.ml_pipeline = HandwritingMLInferencePipeline(self.config.checkpoints_dir)
+        self.compute_device: ComputeDeviceInfo = detect_compute_device()
+        self.ml_pipeline = HandwritingMLInferencePipeline(
+            self.config.checkpoints_dir,
+            device=self.compute_device.device,
+        )
         self.synthesizer = HandwritingSynthesizer(ml_pipeline=self.ml_pipeline)
         self.diagram_detector = PDFDiagramDetector(tesseract_cmd=self.config.tesseract_cmd)
         self.diagram_vectorizer = DiagramVectorizer()

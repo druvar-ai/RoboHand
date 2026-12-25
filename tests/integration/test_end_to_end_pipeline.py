@@ -94,7 +94,7 @@ def test_full_pipeline_sample_to_validated_gcode_and_simulator(
 def test_ui_main_window_navigates_all_pages(qtbot, container: ServiceContainer) -> None:
     window = MainWindow(container)
     qtbot.addWidget(window)
-    assert len(window._pages) == 17
+    assert len(window._pages) == 18
 
     for key in window._page_keys:
         window.navigate_to(key)

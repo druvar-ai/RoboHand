@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 import cv2
@@ -412,3 +413,116 @@ class RedInkEditorSession:
             )
             self.current_bgr[y0:y1, x0:x1] = repaired
             self.removal_mask = cv2.bitwise_or(self.removal_mask, mask)
+
+
+def render_pdf_pages_for_red_ink(
+    pdf_path: str | Path,
+    *,
+    dpi: int = 250,
+    max_pages: int = 200,
+    max_bytes: int = 50 * 1024 * 1024,
+    progress_callback=None,
+    cancel_event=None,
+) -> list[tuple[np.ndarray, float, float]]:
+    """Render each PDF page to BGR image preserving exact page dimensions (pt) and orientation."""
+    import pymupdf
+
+    from core.security import validate_existing_file
+
+    path = validate_existing_file(
+        pdf_path,
+        allowed_extensions={".pdf"},
+        max_bytes=max_bytes,
+    )
+    rendered: list[tuple[np.ndarray, float, float]] = []
+    try:
+        with pymupdf.open(str(path)) as pdf:
+            page_count = len(pdf)
+            if page_count <= 0:
+                raise RedInkRemovalError(f"PDF '{path.name}' contains 0 pages.")
+            if page_count > max_pages:
+                raise RedInkRemovalError(
+                    f"PDF '{path.name}' has {page_count} pages, exceeding the safety limit ({max_pages} pages)."
+                )
+            for idx, page in enumerate(pdf):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RedInkRemovalError("PDF rendering cancelled by user.")
+                if progress_callback:
+                    pct = int(round((idx / max(1, page_count)) * 100.0))
+                    progress_callback(pct, f"Rendering PDF page {idx + 1}/{page_count}...")
+                rect = page.rect
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                if pix.n == 3:
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+                elif pix.n == 1:
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+                else:
+                    bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+                rendered.append((bgr.copy(), float(rect.width), float(rect.height)))
+            if progress_callback:
+                progress_callback(100, f"Rendered {page_count} PDF page(s).")
+    except RedInkRemovalError:
+        raise
+    except Exception as exc:
+        raise RedInkRemovalError(f"Failed rendering PDF '{path.name}': {exc}") from exc
+    return rendered
+
+
+def export_pages_to_pdf(
+    pages_with_size: list[tuple[np.ndarray, float, float]],
+    output_path: str | Path,
+    *,
+    jpeg_quality: int = 92,
+) -> Path:
+    """Export cleaned BGR page images into one multi-page PDF preserving order, size, and orientation."""
+    import pymupdf
+
+    from core.security import atomic_write_bytes
+
+    if not pages_with_size:
+        raise RedInkRemovalError("No processed pages available to export as PDF.")
+    target = Path(output_path)
+    if target.suffix.lower() != ".pdf":
+        target = target.with_suffix(".pdf")
+
+    q = max(50, min(100, int(jpeg_quality)))
+    out_pdf = pymupdf.open()
+    try:
+        for bgr, w_pt, h_pt in pages_with_size:
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+            if not ok:
+                raise RedInkRemovalError("Failed encoding processed page image for PDF export.")
+            page = out_pdf.new_page(width=max(1.0, float(w_pt)), height=max(1.0, float(h_pt)))
+            page.insert_image(page.rect, stream=buf.tobytes())
+        pdf_bytes = out_pdf.tobytes(deflate=True)
+    finally:
+        out_pdf.close()
+
+    return atomic_write_bytes(target, pdf_bytes)
+
+
+def export_pages_to_jpegs(
+    pages_bgr: list[np.ndarray],
+    output_dir: str | Path,
+    *,
+    stem: str,
+    jpeg_quality: int = 92,
+) -> list[Path]:
+    """Export cleaned BGR page images as individual numbered JPEG files in exact order."""
+    from core.security import atomic_write_bytes, sanitize_filename
+
+    if not pages_bgr:
+        raise RedInkRemovalError("No processed pages available to export as JPEG.")
+    out_d = Path(output_dir)
+    out_d.mkdir(parents=True, exist_ok=True)
+    clean_stem = sanitize_filename(stem or "cleaned_document")
+    q = max(50, min(100, int(jpeg_quality)))
+    saved: list[Path] = []
+    for idx, bgr in enumerate(pages_bgr, start=1):
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if not ok:
+            raise RedInkRemovalError(f"Failed encoding page {idx} as JPEG.")
+        dest = out_d / f"{clean_stem}_page_{idx:03d}.jpg"
+        saved.append(atomic_write_bytes(dest, buf.tobytes()))
+    return saved
