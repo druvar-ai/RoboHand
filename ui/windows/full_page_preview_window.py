@@ -57,6 +57,7 @@ from core.document.editor_session import (
     move_element_between_pages,
     move_table_block,
     move_text_block,
+    move_text_blocks,
     move_text_blocks_between_pages,
     redo_edit,
     resize_diagram_block,
@@ -792,6 +793,17 @@ class FullPagePreviewWindow(QWidget):
 
     def _on_text_moved(self, block_id: str, dx_mm: float, dy_mm: float) -> None:
         st = self.container.active_state
+        items = self._authoritative_selected_items()
+        text_ids = list(dict.fromkeys(eid for k, eid in items if k == "text" and eid))
+        if len(text_ids) > 1 and block_id in text_ids:
+            saved_sel = list(items)
+            res = move_text_blocks(st, st.selected_page_index, text_ids, dx_mm, dy_mm, machine=st.active_machine)
+            self._handle_result(res)
+            if res.ok:
+                self._multi_selected_items = saved_sel
+                self.canvas.set_multi_selection(saved_sel)
+                self._update_info_label()
+            return
         res = move_text_block(st, st.selected_page_index, block_id, dx_mm, dy_mm, machine=st.active_machine)
         self._handle_result(res)
 

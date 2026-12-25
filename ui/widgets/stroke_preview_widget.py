@@ -1252,7 +1252,9 @@ class StrokePreviewWidget(QWidget):
                             self._selected_id = eid
                         self.multi_selection_changed.emit(list(self._multi_selected))
                     else:
-                        self._multi_selected = {(kind, eid)}
+                        # Preserve multi-selection when dragging/clicking an item already inside the cluster
+                        if (kind, eid) not in self._multi_selected or len(self._multi_selected) <= 1:
+                            self._multi_selected = {(kind, eid)}
                         self._selected_kind = kind
                         self._selected_id = eid
                         self.multi_selection_changed.emit(list(self._multi_selected))

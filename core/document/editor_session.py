@@ -311,6 +311,76 @@ def move_text_block(
     )
 
 
+def move_text_blocks(
+    state: "ActiveProjectState",
+    page_index: int,
+    block_ids: list[str] | tuple[str, ...],
+    dx_mm: float,
+    dy_mm: float,
+    *,
+    machine: MachineProfile | None = None,
+) -> DocumentEditResult:
+    """Atomically translate a cluster of selected text blocks by the EXACT same (dx, dy) delta.
+
+    Clamps the union bounding box against printable page bounds so the cluster never splits,
+    never regenerates handwriting, and preserves relative spacing and stroke geometry.
+    """
+    doc = ensure_drawing_document(state)
+    if doc is None or not (0 <= page_index < len(doc.pages)):
+        return DocumentEditResult(ok=False, message="No active document page to edit.")
+
+    unique_ids = list(dict.fromkeys(bid for bid in block_ids if bid))
+    if not unique_ids:
+        return DocumentEditResult(ok=False, message="No text blocks selected.")
+    if len(unique_ids) == 1:
+        return move_text_block(state, page_index, unique_ids[0], dx_mm, dy_mm, machine=machine)
+
+    pg = doc.pages[page_index]
+    id_set = set(unique_ids)
+    selected_indices = [i for i, tb in enumerate(pg.text_blocks) if tb.id in id_set]
+    if len(selected_indices) != len(id_set):
+        found = {pg.text_blocks[i].id for i in selected_indices}
+        missing = [bid for bid in unique_ids if bid not in found]
+        return DocumentEditResult(
+            ok=False,
+            message=f"Selected text block(s) not found on Page {page_index + 1}: {', '.join(missing)}.",
+        )
+
+    blocks = [pg.text_blocks[i] for i in selected_indices]
+    ux0 = min(tb.bbox_mm.x0 for tb in blocks)
+    uy0 = min(tb.bbox_mm.y0 for tb in blocks)
+    ux1 = max(tb.bbox_mm.x1 for tb in blocks)
+    uy1 = max(tb.bbox_mm.y1 for tb in blocks)
+    gw, gh = ux1 - ux0, uy1 - uy0
+
+    x_min, y_min, x_max, y_max = _page_printable_bounds(pg)
+    new_ux0 = max(x_min, min(max(x_min, x_max - gw), ux0 + dx_mm))
+    new_uy0 = max(y_min, min(max(y_min, y_max - gh), uy0 + dy_mm))
+    eff_dx = new_ux0 - ux0
+    eff_dy = new_uy0 - uy0
+    if abs(eff_dx) < 1e-4 and abs(eff_dy) < 1e-4:
+        return DocumentEditResult(ok=False, message="Selected cluster already at boundary or unchanged.")
+
+    _push_undo(state, page_indices=[page_index])
+    for i in selected_indices:
+        pg.text_blocks[i] = pg.text_blocks[i].translated(eff_dx, eff_dy)
+    pg.sync_flat_strokes()
+
+    state.selected_page_index = page_index
+    state.selected_element_kind = "text"
+    state.selected_element_id = unique_ids[-1]
+    state.trajectories = doc.to_document_trajectories()
+    state.dirty = True
+    state.mark_gcode_outdated(f"Moved {len(selected_indices)} selected text blocks as a cluster.")
+    warnings = _recompute_post_edit_warnings(state, page_index, machine or state.active_machine)
+    return DocumentEditResult(
+        ok=True,
+        message=f"Moved {len(selected_indices)} selected line(s) by ({eff_dx:+.1f}, {eff_dy:+.1f}) mm on Page {page_index + 1}.",
+        warnings=warnings,
+        new_page_index=page_index,
+    )
+
+
 def move_diagram_block(
     state: "ActiveProjectState",
     page_index: int,

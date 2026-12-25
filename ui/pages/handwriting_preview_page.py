@@ -52,6 +52,7 @@ from core.document.editor_session import (
     move_table_between_pages,
     move_table_block,
     move_text_block,
+    move_text_blocks,
     move_text_blocks_between_pages,
     redo_edit,
     reorder_page_element,
@@ -61,6 +62,7 @@ from core.document.editor_session import (
     undo_edit,
     update_table_structure,
 )
+from core.document.layout_compactor import compact_document_empty_space
 from core.document.semantic_editor import edit_single_table_cell, edit_text_block_with_format
 from core.geometry.curves import page_to_svg
 from core.geometry.strokes import PageTrajectories
@@ -291,12 +293,20 @@ class HandwritingPreviewPage(BasePage):
         self.btn_delete_page.setToolTip("Delete the entire current page (requires confirmation)")
         self.btn_delete_page.clicked.connect(lambda: self.delete_current_page(confirm=True))
 
+        self.btn_remove_empty_space = QPushButton("Remove Empty Space")
+        self.btn_remove_empty_space.setProperty("secondary", True)
+        self.btn_remove_empty_space.setToolTip(
+            "Intelligently compact unused vertical space across pages without resizing or distorting handwriting"
+        )
+        self.btn_remove_empty_space.clicked.connect(self.remove_empty_space)
+
         for w in (
             page_mgmt_lbl,
             self.btn_page_move_back,
             self.btn_page_move_fwd,
             self.page_move_target_spin,
             self.btn_page_move_go,
+            self.btn_remove_empty_space,
             self.btn_delete_page,
         ):
             page_mgmt_row.addWidget(w)
@@ -931,6 +941,16 @@ class HandwritingPreviewPage(BasePage):
 
     def _on_canvas_text_moved(self, block_id: str, dx_mm: float, dy_mm: float) -> None:
         st = self.container.active_state
+        text_ids = self._selected_text_block_ids()
+        if len(text_ids) > 1 and block_id in text_ids:
+            saved_sel = list(self._authoritative_selected_items())
+            res = move_text_blocks(st, st.selected_page_index, text_ids, dx_mm, dy_mm, machine=st.active_machine)
+            self._apply_edit_result(res)
+            if res.ok:
+                self._multi_selected_items = saved_sel
+                self.preview_widget.set_multi_selection(saved_sel)
+                self._refresh_inspector_controls()
+            return
         res = move_text_block(st, st.selected_page_index, block_id, dx_mm, dy_mm, machine=st.active_machine)
         self._apply_edit_result(res)
 
@@ -1395,6 +1415,15 @@ class HandwritingPreviewPage(BasePage):
         if res.ok:
             self._clear_all_selection_state()
         self._apply_edit_result(res)
+        return res
+
+    def remove_empty_space(self) -> DocumentEditResult:
+        """One-click intelligent vertical empty-space compaction across all document pages."""
+        st = self.container.active_state
+        res = compact_document_empty_space(st, machine=st.active_machine)
+        if res.ok and res.message.startswith("Empty space removed"):
+            self._clear_all_selection_state()
+        self._apply_edit_result(res, show_dialog=not res.ok)
         return res
 
     def _apply_edit_result(self, res: DocumentEditResult, *, show_dialog: bool = True) -> None:
