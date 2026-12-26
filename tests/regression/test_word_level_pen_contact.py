@@ -144,3 +144,72 @@ def test_h_and_i_speeds_offsets_and_no_travel_while_down() -> None:
     assert "F600" in gen.combined_gcode
     assert gen.validation_report.is_valid, gen.validation_report.errors
     assert not any(e.code == "RAPID_WHILE_PEN_DOWN" for e in gen.validation_report.errors)
+
+
+def test_j_significance_single_continuous_interval_single_and_multipass() -> None:
+    """'significance' (16 strokes) MUST stay down continuously from s to final e even with enable_multipass=True."""
+    m = _load_saved_machine()
+    pc = PageConfig(preset="A5", margin_left_mm=0.0, margin_right_mm=12.0, margin_top_mm=14.0, margin_bottom_mm=14.0, is_confirmed=True)
+    traj = HandwritingSynthesizer().synthesize("significance", config=SynthesisConfig.from_page_config(pc))
+    assert len(traj.pages[0].strokes) >= 10
+    zp = m.resolve_z_profile(None)
+
+    for mp in (False, True):
+        gen = GCodeGenerator().generate(traj, m, GCodeGenerationConfig(orientation="portrait", enable_multipass=mp))
+        assert gen.validation_report.is_valid, gen.validation_report.errors
+        intervals = _extract_pen_intervals(gen.combined_gcode, zp.pen_down_z_mm, zp.pen_up_z_mm)
+        assert len(intervals) == 1, f"enable_multipass={mp}: expected 1 continuous interval for 'significance', got {len(intervals)}"
+        assert gen.pen_lifts == 1
+
+
+def test_k_e2e_exact_sentence_multipass_and_drawing_doc_roundtrip() -> None:
+    """End-to-end G-code for 'Hello, my name is significance lowercase.' with enable_multipass=True & DrawingDocument."""
+    from core.diagram.diagram_models import DrawingDocument
+
+    m = _load_saved_machine()
+    pc = PageConfig(preset="A5", margin_left_mm=0.0, margin_right_mm=12.0, margin_top_mm=14.0, margin_bottom_mm=14.0, is_confirmed=True)
+    sentence = "Hello, my name is significance lowercase."
+    traj = HandwritingSynthesizer().synthesize(sentence, config=SynthesisConfig.from_page_config(pc))
+    dd_traj = DrawingDocument.from_document_trajectories(traj).to_document_trajectories()
+    zp = m.resolve_z_profile(None)
+
+    for label, tr in (("direct", traj), ("drawing_doc_roundtrip", dd_traj)):
+        for mp in (False, True):
+            gen = GCodeGenerator().generate(tr, m, GCodeGenerationConfig(orientation="portrait", enable_multipass=mp))
+            assert gen.validation_report.is_valid, f"{label} mp={mp}: {gen.validation_report.errors}"
+            intervals = _extract_pen_intervals(gen.combined_gcode, zp.pen_down_z_mm, zp.pen_up_z_mm)
+            assert len(intervals) == 6, f"{label} mp={mp}: expected 6 word intervals, got {len(intervals)}"
+            assert gen.pen_lifts == 6
+
+
+def test_l_cat_and_long_sentence_arbitrary_word_lengths() -> None:
+    """Short word 'cat' and long multi-word sentence preserve exact 1-touch/1-lift per word."""
+    m = _load_saved_machine()
+    pc = PageConfig(preset="A5", margin_left_mm=0.0, margin_right_mm=12.0, margin_top_mm=14.0, margin_bottom_mm=14.0, is_confirmed=True)
+    zp = m.resolve_z_profile(None)
+
+    cat_traj = HandwritingSynthesizer().synthesize("cat", config=SynthesisConfig.from_page_config(pc))
+    cat_gen = GCodeGenerator().generate(cat_traj, m, GCodeGenerationConfig(orientation="portrait", enable_multipass=True))
+    assert len(_extract_pen_intervals(cat_gen.combined_gcode, zp.pen_down_z_mm, zp.pen_up_z_mm)) == 1
+
+    long_sentence = (
+        "Electroencephalography demonstrates extraordinary significance "
+        "throughout computational neuroscience, characterization, and implementation."
+    )
+    expected_words = len(long_sentence.split())
+    long_traj = HandwritingSynthesizer().synthesize(long_sentence, config=SynthesisConfig.from_page_config(pc))
+    long_gen = GCodeGenerator().generate(long_traj, m, GCodeGenerationConfig(orientation="portrait", enable_multipass=True))
+    assert long_gen.validation_report.is_valid, long_gen.validation_report.errors
+    intervals = _extract_pen_intervals(long_gen.combined_gcode, zp.pen_down_z_mm, zp.pen_up_z_mm)
+    assert len(intervals) == expected_words, f"Expected {expected_words} word intervals, got {len(intervals)}"
+
+
+def test_m_transforms_and_multipass_shift_preserve_word_id() -> None:
+    """transform_stroke() and _shift_stroke_axis() must preserve word_id."""
+    from core.geometry.strokes import Point2D, VectorStroke
+    from core.geometry.transforms import transform_stroke
+    from core.printer.multipass import _shift_stroke_axis
+
+    st = VectorStroke(points=[Point2D(x=1.0, y=2.0), Point2D(x=5.0, y=4.0)], word_id="p0_w99")
+    assert transform_stroke(st, translate_x=10.0, translate_y=5.0).word_id == "p0_w99"
+    assert _shift_stroke_axis(st, 1.0, axis="y").word_id == "p0_w99"

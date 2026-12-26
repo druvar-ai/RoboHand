@@ -183,6 +183,7 @@ def transform_stroke(
         is_pen_down=stroke.is_pen_down,
         is_inferred=stroke.is_inferred,
         is_diagram=stroke.is_diagram,
+        word_id=stroke.word_id,
         source=stroke.source,
     )
 

@@ -78,6 +78,7 @@ def _group_atomic_elements(
         return []
 
     diag_buckets: dict[int, list[int]] = {}
+    word_buckets: dict[str, list[int]] = {}
     free_strokes: list[tuple[float, float, int]] = []
 
     for idx, st in enumerate(strokes):
@@ -90,7 +91,12 @@ def _group_atomic_elements(
                     diag_buckets.setdefault(d_idx, []).append(idx)
                     assigned_diag = True
                     break
-        if not assigned_diag:
+        if assigned_diag:
+            continue
+        wid = None if getattr(st, "is_diagram", False) else getattr(st, "word_id", None)
+        if wid is not None:
+            word_buckets.setdefault(str(wid), []).append(idx)
+        else:
             c0, c1 = (sx0, sx1) if axis == "x" else (sy0, sy1)
             free_strokes.append((c0, c1, idx))
 
@@ -98,6 +104,17 @@ def _group_atomic_elements(
 
     # Diagram blocks stay whole unless taller than a full printer travel span (handled cleanly if needed)
     for d_idx, idxs in diag_buckets.items():
+        if axis == "x":
+            cs0 = [strokes[i].bounding_box()[0] for i in idxs]
+            cs1 = [strokes[i].bounding_box()[2] for i in idxs]
+        else:
+            cs0 = [strokes[i].bounding_box()[1] for i in idxs]
+            cs1 = [strokes[i].bounding_box()[3] for i in idxs]
+        groups.append((min(cs0), max(cs1), idxs))
+
+    # Keep every stroke sharing a source word_id together atomically so dots/crossbars/descenders
+    # (e.g. inside 'significance') can NEVER be split across pass boundaries.
+    for _wid, idxs in word_buckets.items():
         if axis == "x":
             cs0 = [strokes[i].bounding_box()[0] for i in idxs]
             cs1 = [strokes[i].bounding_box()[2] for i in idxs]
@@ -144,6 +161,7 @@ def _shift_stroke_axis(
         is_pen_down=stroke.is_pen_down,
         is_inferred=stroke.is_inferred,
         is_diagram=stroke.is_diagram,
+        word_id=stroke.word_id,
         source=stroke.source,
     )
 

@@ -142,9 +142,9 @@ class ProjectManager:
         atomic_write_text(doc_file, state.document_text)
 
         traj_file: str | None = None
-        if state.trajectories is not None:
+        if state.trajectories is not None and state.drawing_document is None:
             t_path = pdir / "trajectories.json"
-            atomic_write_text(t_path, state.trajectories.model_dump_json(indent=2))
+            atomic_write_text(t_path, state.trajectories.model_dump_json())
             traj_file = str(t_path)
 
         gcode_file: str | None = None
@@ -156,16 +156,18 @@ class ProjectManager:
         if state.extracted_document is not None:
             atomic_write_text(
                 pdir / "extracted_document.json",
-                state.extracted_document.model_dump_json(indent=2),
+                state.extracted_document.model_dump_json(),
             )
         atomic_write_text(
             pdir / "diagrams.json",
-            json.dumps([d.model_dump(mode="json") for d in state.detected_diagrams], indent=2),
+            json.dumps([d.model_dump(mode="json") for d in state.detected_diagrams]),
         )
         if state.drawing_document is not None:
             atomic_write_text(
                 pdir / "drawing_document.json",
-                state.drawing_document.model_dump_json(indent=2),
+                state.drawing_document.model_dump_json(
+                    exclude={"pages": {"__all__": {"handwriting_strokes", "diagram_strokes"}}}
+                ),
             )
             state.semantic_document = build_semantic_document(
                 state.drawing_document,
@@ -177,7 +179,7 @@ class ProjectManager:
         if state.semantic_document is not None:
             atomic_write_text(
                 pdir / "semantic_document.json",
-                state.semantic_document.model_dump_json(indent=2),
+                state.semantic_document.model_dump_json(),
             )
 
         manifest: dict[str, Any] = {
@@ -279,7 +281,14 @@ class ProjectManager:
             "page_config": state.page_config.model_dump(mode="json"),
             "synthesis_config": state.synthesis_config.model_dump(mode="json"),
             "gcode_config": state.gcode_config.model_dump(mode="json"),
-            "drawing_document": state.drawing_document.model_dump(mode="json") if state.drawing_document else None,
+            "drawing_document": (
+                state.drawing_document.model_dump(
+                    mode="json",
+                    exclude={"pages": {"__all__": {"handwriting_strokes", "diagram_strokes"}}},
+                )
+                if state.drawing_document
+                else None
+            ),
             "semantic_document": state.semantic_document.model_dump(mode="json") if state.semantic_document else None,
             "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
             "selected_page_index": int(state.selected_page_index),
@@ -322,6 +331,11 @@ class ProjectManager:
             if raw.get("drawing_document")
             else None
         )
+        if drawing_doc is not None:
+            for i_pg, pg_obj in enumerate(drawing_doc.pages):
+                pg_obj.page_index = i_pg
+                if not pg_obj.handwriting_strokes and pg_obj.text_blocks:
+                    pg_obj.sync_flat_strokes()
         sem_doc = (
             SemanticDocument.model_validate(raw["semantic_document"])
             if raw.get("semantic_document")
@@ -435,9 +449,21 @@ class ProjectManager:
         if "gcode_config" in manifest:
             gcode_cfg = GCodeGenerationConfig.model_validate(manifest["gcode_config"])
 
+        drawing_doc: DrawingDocument | None = None
+        dd_path = pdir / "drawing_document.json"
+        if dd_path.exists():
+            try:
+                drawing_doc = DrawingDocument.model_validate_json(dd_path.read_text(encoding="utf-8"))
+                for i_pg, pg_obj in enumerate(drawing_doc.pages):
+                    pg_obj.page_index = i_pg
+                    if not pg_obj.handwriting_strokes and (pg_obj.text_blocks or getattr(pg_obj, "table_blocks", [])):
+                        pg_obj.sync_flat_strokes()
+            except Exception as exc:
+                logger.warning("Failed loading drawing_document.json: %s", exc)
+
         trajectories: DocumentTrajectories | None = None
         t_path = pdir / "trajectories.json"
-        if t_path.exists():
+        if drawing_doc is None and t_path.exists():
             try:
                 trajectories = DocumentTrajectories.model_validate_json(
                     t_path.read_text(encoding="utf-8")
@@ -461,14 +487,6 @@ class ProjectManager:
                 detected_diagrams = [DetectedDiagram.model_validate(d) for d in raw_diags]
             except Exception as exc:
                 logger.warning("Failed loading diagrams.json: %s", exc)
-
-        drawing_doc: DrawingDocument | None = None
-        dd_path = pdir / "drawing_document.json"
-        if dd_path.exists():
-            try:
-                drawing_doc = DrawingDocument.model_validate_json(dd_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                logger.warning("Failed loading drawing_document.json: %s", exc)
 
         profile: HandwritingProfile | None = None
         profile_id = manifest.get("active_profile_id") or rec.active_profile_id
