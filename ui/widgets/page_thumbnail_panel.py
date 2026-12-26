@@ -51,6 +51,7 @@ class CompactPageThumbnailWidget(QWidget):
         self._dg_path = QPainterPath()
         self._pixmap_cache: QPixmap | None = None
         self._pixmap_key: tuple | None = None
+        self._cached_geom_sig: tuple | None = None
         self.setMinimumSize(190, 220)
         self.setMaximumHeight(280)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -72,16 +73,42 @@ class CompactPageThumbnailWidget(QWidget):
         selected_kind: str = "",
         selected_id: str = "",
     ) -> None:
+        geom_sig = (
+            (
+                id(drawing_page.handwriting_strokes),
+                id(drawing_page.diagram_strokes),
+                len(drawing_page.handwriting_strokes),
+                len(drawing_page.diagram_strokes),
+            )
+            if drawing_page is not None
+            else (
+                id(page_traj.strokes) if page_traj is not None else 0,
+                len(page_traj.strokes) if page_traj is not None else 0,
+                0,
+                0,
+            )
+        )
+        geom_changed = geom_sig != self._cached_geom_sig
+        visual_changed = (
+            geom_changed
+            or page_index != self._page_index
+            or page_count != self._page_count
+            or selected_kind != self._selected_kind
+            or selected_id != self._selected_id
+        )
         self._drawing_page = drawing_page
         self._page_traj = page_traj
         self._page_index = max(0, page_index)
         self._page_count = max(1, page_count)
         self._selected_kind = selected_kind
         self._selected_id = selected_id
-        self._rev += 1
-        self._hw_path, self._dg_path = _compile_page_paths(page_traj)
-        self._pixmap_cache = None
-        self.update()
+        if geom_changed:
+            self._cached_geom_sig = geom_sig
+            self._hw_path, self._dg_path = _compile_page_paths(page_traj)
+        if visual_changed:
+            self._rev += 1
+            self._pixmap_cache = None
+            self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -160,6 +187,7 @@ class PageThumbnailTile(QFrame):
         self._dg_path = QPainterPath()
         self._pixmap_cache: QPixmap | None = None
         self._pixmap_key: tuple | None = None
+        self._cached_geom_sig: tuple | None = None
         self._cached_geom_sig: tuple | None = None
 
         self.setAcceptDrops(True)

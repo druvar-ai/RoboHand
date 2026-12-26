@@ -11,6 +11,16 @@ from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 logger = logging.getLogger(__name__)
 
 
+def safe_emit(signal: Any, *args: Any) -> bool:
+    """Emit a Qt signal safely, ignoring deleted C++ signal sources on shutdown/close."""
+    try:
+        signal.emit(*args)
+        return True
+    except RuntimeError:
+        logger.debug("Dropped background worker signal because receiver/source was deleted.")
+        return False
+
+
 class WorkerSignals(QObject):
     """Qt signals emitted by BackgroundWorker."""
 
@@ -29,14 +39,25 @@ class BackgroundWorker(QRunnable):
         self.args = args
         self.kwargs = kwargs
         self.signals = WorkerSignals()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
 
     @Slot()
     def run(self) -> None:
         try:
+            if self._cancelled:
+                return
             res = self.fn(*self.args, **self.kwargs)
-            self.signals.result.emit(res)
+            if not self._cancelled:
+                safe_emit(self.signals.result, res)
         except Exception as exc:
             logger.exception("Background task failed: %s", exc)
-            self.signals.error.emit(f"{exc}\n\n{traceback.format_exc(limit=3)}")
+            safe_emit(self.signals.error, f"{exc}\n\n{traceback.format_exc(limit=3)}")
         finally:
-            self.signals.finished.emit()
+            safe_emit(self.signals.finished)

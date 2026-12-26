@@ -325,6 +325,21 @@ class FullPagePreviewWindow(QWidget):
         self.btn_edit_diag.setToolTip("Edit diagram labels, shapes, arrows, grouping, and rotation")
         self.btn_edit_diag.clicked.connect(self.open_diagram_components_editor)
 
+        self.btn_remove_empty_page = QPushButton("Remove Empty Space – Current Page")
+        self.btn_remove_empty_page.setProperty("secondary", True)
+        self.btn_remove_empty_page.setToolTip("Compact unused vertical space strictly on the current page")
+        self.btn_remove_empty_page.clicked.connect(lambda: self._open_empty_space_dialog(scope="current_page"))
+
+        self.btn_remove_empty_space = QPushButton("Remove Empty Space – Entire Document")
+        self.btn_remove_empty_space.setProperty("secondary", True)
+        self.btn_remove_empty_space.setToolTip("Detect, preview, and selectively remove empty vertical space across all pages")
+        self.btn_remove_empty_space.clicked.connect(lambda: self._open_empty_space_dialog(scope="document"))
+
+        self.btn_delete_current_page = QPushButton("Delete Current Page")
+        self.btn_delete_current_page.setProperty("danger", True)
+        self.btn_delete_current_page.setToolTip("Delete the entire currently selected page (requires confirmation)")
+        self.btn_delete_current_page.clicked.connect(self._delete_current_page)
+
         self.cb_pen_up = QCheckBox("Pen-Up")
         self.cb_pen_up.toggled.connect(lambda v: self.canvas.set_show_pen_up(v))
 
@@ -351,6 +366,9 @@ class FullPagePreviewWindow(QWidget):
         ):
             fmt_bar.addWidget(w)
         fmt_bar.addStretch()
+        fmt_bar.addWidget(self.btn_remove_empty_page)
+        fmt_bar.addWidget(self.btn_remove_empty_space)
+        fmt_bar.addWidget(self.btn_delete_current_page)
         for w in (self.cb_pen_up, self.cb_snap, self.cb_rulers):
             fmt_bar.addWidget(w)
         root.addLayout(fmt_bar)
@@ -1641,6 +1659,61 @@ class FullPagePreviewWindow(QWidget):
     def redo(self) -> None:
         res = redo_edit(self.container.active_state)
         self.container.editor_bridge.notify_edit_result(res)
+
+    def _delete_current_page(self) -> None:
+        from core.document.editor_session import delete_page
+
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or len(doc.pages) <= 1:
+            QMessageBox.information(self, "Delete Current Page", "Cannot delete the only remaining page.")
+            return
+        if not confirm_destructive_action(
+            self,
+            "Delete Current Page",
+            f"Delete entire Page {st.selected_page_index + 1} of {len(doc.pages)} and all its content?",
+        ):
+            return
+        res = delete_page(st, st.selected_page_index, machine=st.active_machine)
+        if res.ok:
+            self._clear_all_selection_state()
+        self._handle_result(res)
+
+    def _open_empty_space_dialog(self, *, scope: str = "document") -> None:
+        from core.document.layout_compactor import (
+            compact_current_page_empty_space,
+            compact_document_empty_space,
+        )
+        from ui.dialogs.empty_space_dialog import EmptySpaceRemovalDialog
+
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not doc.pages:
+            return
+        dlg = EmptySpaceRemovalDialog(
+            doc,
+            self,
+            scope=scope,
+            target_page_index=st.selected_page_index,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if scope == "current_page":
+            res = compact_current_page_empty_space(
+                st,
+                st.selected_page_index,
+                selected_region_ids=dlg.selected_region_ids(),
+                machine=st.active_machine,
+            )
+        else:
+            res = compact_document_empty_space(
+                st,
+                selected_region_ids=dlg.selected_region_ids(),
+                machine=st.active_machine,
+            )
+        if res.ok and res.message.startswith("Empty space removed"):
+            self._clear_all_selection_state()
+        self._handle_result(res)
 
     def delete_selected(self) -> None:
         st = self.container.active_state

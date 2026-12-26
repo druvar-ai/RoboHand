@@ -98,7 +98,10 @@ def _snapshot_state(
                 "selected_element_id": str(state.selected_element_id),
             }
     return {
-        "drawing_document": doc.model_dump(mode="json"),
+        "drawing_document": doc.model_dump(
+            mode="json",
+            exclude={"pages": {"__all__": {"handwriting_strokes", "diagram_strokes"}}},
+        ),
         "detected_diagrams": [d.model_dump(mode="json") for d in state.detected_diagrams],
         "document_text": state.document_text,
         "selected_page_index": int(state.selected_page_index),

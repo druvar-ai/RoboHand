@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.container import ServiceContainer
+from core.document.text_sync import sync_document_text_to_drawing
 from core.document.text_validator import (
     TYPOGRAPHIC_SUGGESTIONS,
     normalize_unicode_preserve_text,
@@ -34,6 +36,11 @@ class TextEditorPage(BasePage):
 
     def __init__(self, container: ServiceContainer, parent=None) -> None:
         super().__init__(container, parent)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(220)
+        self._sync_timer.timeout.connect(self.flush_text_sync)
+        self._pending_sync = False
 
         import_btn = QPushButton("Import Document...")
         import_btn.setProperty("secondary", True)
@@ -174,7 +181,7 @@ class TextEditorPage(BasePage):
 
     def on_activated(self) -> None:
         st = self.container.active_state
-        if st.document_text and self.text_edit.toPlainText() != st.document_text:
+        if self.text_edit.toPlainText() != st.document_text:
             self.text_edit.blockSignals(True)
             self.text_edit.setPlainText(st.document_text)
             self.text_edit.blockSignals(False)
@@ -193,8 +200,46 @@ class TextEditorPage(BasePage):
             self.diagram_summary_lbl.setText("Diagrams attached: 0 (Text-only layout)")
 
     def _on_text_changed(self) -> None:
-        self.container.active_state.document_text = self.text_edit.toPlainText()
-        self.container.active_state.dirty = True
+        st = self.container.active_state
+        st._text_revision = int(getattr(st, "_text_revision", 0)) + 1  # type: ignore[attr-defined]
+        st.document_text = self.text_edit.toPlainText()
+        st.dirty = True
+        if st.drawing_document is not None and st.drawing_document.pages:
+            self._pending_sync = True
+            self._sync_timer.start()
+
+    def flush_text_sync(self, *, force: bool = False) -> bool:
+        """Commit pending text edits into DrawingDocument & trajectories atomically.
+
+        Returns ``True`` if synchronization succeeded (or was not needed), ``False`` on failure.
+        """
+        if not self._pending_sync and not force:
+            return True
+        self._sync_timer.stop()
+        self._pending_sync = False
+        st = self.container.active_state
+        latest_text = self.text_edit.toPlainText()
+        st.document_text = latest_text
+        if st.drawing_document is None or not st.drawing_document.pages:
+            return True
+        res = sync_document_text_to_drawing(
+            st,
+            latest_text,
+            synthesizer=self.container.synthesizer,
+            record_undo=True,
+        )
+        if res.ok and res.changed:
+            self.container.editor_bridge.notify_document_changed()
+            self.state_changed.emit()
+            self.status_message.emit(res.message)
+        elif not res.ok:
+            self.status_message.emit(res.message)
+        return res.ok
+
+    def hideEvent(self, event) -> None:
+        if self._pending_sync:
+            self.flush_text_sync()
+        super().hideEvent(event)
 
     def _validate_text(self) -> None:
         txt = normalize_unicode_preserve_text(self.text_edit.toPlainText())
@@ -249,6 +294,18 @@ class TextEditorPage(BasePage):
         )
         st.synthesis_config = cfg
         st.document_text = text
+        st._text_revision = int(getattr(st, "_text_revision", 0)) + 1  # type: ignore[attr-defined]
+        # Always flush & validate text -> DrawingDocument synchronization BEFORE navigating Next
+        if st.drawing_document is not None and st.drawing_document.pages:
+            ok = self.flush_text_sync(force=True)
+            if not ok:
+                QMessageBox.warning(
+                    self,
+                    "Synchronization Failed",
+                    "Could not synchronize your latest text edits into the handwritten document. "
+                    "Please review the text and try again.",
+                )
+                return
         pc = st.page_config.model_copy()
         pc.base_writing_size_mm = self.writing_size.value()
         if not pc.is_confirmed:

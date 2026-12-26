@@ -62,7 +62,10 @@ from core.document.editor_session import (
     undo_edit,
     update_table_structure,
 )
-from core.document.layout_compactor import compact_document_empty_space
+from core.document.layout_compactor import (
+    compact_current_page_empty_space,
+    compact_document_empty_space,
+)
 from core.document.semantic_editor import edit_single_table_cell, edit_text_block_with_format
 from core.geometry.curves import page_to_svg
 from core.geometry.strokes import PageTrajectories
@@ -135,6 +138,67 @@ class HandwritingPreviewPage(BasePage):
 
         for w in (back_cfg_btn, self.btn_header_full_preview, compare_btn, svg_btn, self.gcode_btn):
             self.header_actions.addWidget(w)
+
+        # --- Always-Visible Top Page Management Bar (outside scroll & collapsible sections) ---
+        top_page_bar = QFrame()
+        top_page_bar.setObjectName("Card")
+        tpb_lay = QHBoxLayout(top_page_bar)
+        tpb_lay.setContentsMargins(10, 6, 10, 6)
+        tpb_lay.setSpacing(8)
+
+        page_mgmt_lbl = QLabel("Page Actions:")
+        page_mgmt_lbl.setStyleSheet("font-weight: 700;")
+        self.btn_page_move_back = QPushButton("Move Page ←")
+        self.btn_page_move_back.setProperty("secondary", True)
+        self.btn_page_move_back.setToolTip("Move the entire current page one position backward")
+        self.btn_page_move_back.clicked.connect(self.move_current_page_backward)
+
+        self.btn_page_move_fwd = QPushButton("Move Page →")
+        self.btn_page_move_fwd.setProperty("secondary", True)
+        self.btn_page_move_fwd.setToolTip("Move the entire current page one position forward")
+        self.btn_page_move_fwd.clicked.connect(self.move_current_page_forward)
+
+        self.page_move_target_spin = QSpinBox()
+        self.page_move_target_spin.setRange(1, 1)
+        self.page_move_target_spin.setPrefix("To #")
+        self.page_move_target_spin.setToolTip("Destination 1-based page number")
+        self.btn_page_move_go = QPushButton("Reorder")
+        self.btn_page_move_go.setProperty("secondary", True)
+        self.btn_page_move_go.setToolTip("Move the entire current page to the specified page number")
+        self.btn_page_move_go.clicked.connect(self._move_current_page_to_spin)
+
+        self.btn_remove_empty_page = QPushButton("Remove Empty Space – Current Page")
+        self.btn_remove_empty_page.setProperty("secondary", True)
+        self.btn_remove_empty_page.setToolTip(
+            "Detect, preview, and compact unused vertical space strictly on the current page (other pages untouched)"
+        )
+        self.btn_remove_empty_page.clicked.connect(self.open_empty_space_current_page_dialog)
+
+        self.btn_remove_empty_space = QPushButton("Remove Empty Space – Entire Document")
+        self.btn_remove_empty_space.setProperty("secondary", True)
+        self.btn_remove_empty_space.setToolTip(
+            "Automatically detect, preview, and selectively remove empty vertical space across the entire document"
+        )
+        self.btn_remove_empty_space.clicked.connect(self.open_empty_space_dialog)
+
+        self.btn_delete_page = QPushButton("Delete Current Page")
+        self.btn_delete_page.setProperty("danger", True)
+        self.btn_delete_page.setToolTip("Delete the entire currently selected page (requires confirmation)")
+        self.btn_delete_page.clicked.connect(lambda: self.delete_current_page(confirm=True))
+
+        for w in (
+            page_mgmt_lbl,
+            self.btn_page_move_back,
+            self.btn_page_move_fwd,
+            self.page_move_target_spin,
+            self.btn_page_move_go,
+        ):
+            tpb_lay.addWidget(w)
+        tpb_lay.addStretch(1)
+        tpb_lay.addWidget(self.btn_remove_empty_page)
+        tpb_lay.addWidget(self.btn_remove_empty_space)
+        tpb_lay.addWidget(self.btn_delete_page)
+        self.root_layout.addWidget(top_page_bar)
 
         # --- Main Two-Zone Split: Center Scrollable Workspace (Left/Center) + Compact Preview Panel (Right) ---
         outer_split = QHBoxLayout()
@@ -263,55 +327,6 @@ class HandwritingPreviewPage(BasePage):
             transfer_btn_row.addWidget(b)
         transfer_btn_row.addStretch()
         info_grid.addLayout(transfer_btn_row, 5, 0, 1, 2)
-
-        # Page-level Management Row (strictly separate from line-level transfer)
-        page_mgmt_row = QHBoxLayout()
-        page_mgmt_row.setSpacing(6)
-        page_mgmt_lbl = QLabel("Page:")
-        page_mgmt_lbl.setStyleSheet("font-weight: 600;")
-        self.btn_page_move_back = QPushButton("Move Page ←")
-        self.btn_page_move_back.setProperty("secondary", True)
-        self.btn_page_move_back.setToolTip("Move the entire current page one position backward")
-        self.btn_page_move_back.clicked.connect(self.move_current_page_backward)
-
-        self.btn_page_move_fwd = QPushButton("Move Page →")
-        self.btn_page_move_fwd.setProperty("secondary", True)
-        self.btn_page_move_fwd.setToolTip("Move the entire current page one position forward")
-        self.btn_page_move_fwd.clicked.connect(self.move_current_page_forward)
-
-        self.page_move_target_spin = QSpinBox()
-        self.page_move_target_spin.setRange(1, 1)
-        self.page_move_target_spin.setPrefix("To #")
-        self.page_move_target_spin.setToolTip("Destination 1-based page number")
-        self.btn_page_move_go = QPushButton("Reorder")
-        self.btn_page_move_go.setProperty("secondary", True)
-        self.btn_page_move_go.setToolTip("Move the entire current page to the specified page number")
-        self.btn_page_move_go.clicked.connect(self._move_current_page_to_spin)
-
-        self.btn_delete_page = QPushButton("Delete Page")
-        self.btn_delete_page.setProperty("danger", True)
-        self.btn_delete_page.setToolTip("Delete the entire current page (requires confirmation)")
-        self.btn_delete_page.clicked.connect(lambda: self.delete_current_page(confirm=True))
-
-        self.btn_remove_empty_space = QPushButton("Remove Empty Space")
-        self.btn_remove_empty_space.setProperty("secondary", True)
-        self.btn_remove_empty_space.setToolTip(
-            "Intelligently compact unused vertical space across pages without resizing or distorting handwriting"
-        )
-        self.btn_remove_empty_space.clicked.connect(self.remove_empty_space)
-
-        for w in (
-            page_mgmt_lbl,
-            self.btn_page_move_back,
-            self.btn_page_move_fwd,
-            self.page_move_target_spin,
-            self.btn_page_move_go,
-            self.btn_remove_empty_space,
-            self.btn_delete_page,
-        ):
-            page_mgmt_row.addWidget(w)
-        page_mgmt_row.addStretch()
-        info_grid.addLayout(page_mgmt_row, 6, 0, 1, 2)
 
         # Categorized Final Review Element Explorer (Paragraphs, Numbered Lists, Tables, Diagrams, Reserved)
         cat_hdr = QHBoxLayout()
@@ -936,8 +951,8 @@ class HandwritingPreviewPage(BasePage):
         st = self.container.active_state
         st.selected_element_kind = kind
         st.selected_element_id = element_id
+        # notify_selection_changed triggers _on_bridge_selection_changed -> single refresh
         self.container.editor_bridge.notify_selection_changed(st.selected_page_index, kind, element_id)
-        self._refresh_inspector_controls()
 
     def _on_canvas_text_moved(self, block_id: str, dx_mm: float, dy_mm: float) -> None:
         st = self.container.active_state
@@ -1417,10 +1432,63 @@ class HandwritingPreviewPage(BasePage):
         self._apply_edit_result(res)
         return res
 
-    def remove_empty_space(self) -> DocumentEditResult:
+    def open_empty_space_current_page_dialog(self) -> DocumentEditResult:
+        """Open non-destructive Empty-Space Detection & Preview dialog scoped to the current page only."""
+        from ui.dialogs.empty_space_dialog import EmptySpaceRemovalDialog
+
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not doc.pages:
+            res = DocumentEditResult(ok=False, message="No active document loaded.")
+            self._apply_edit_result(res, show_dialog=True)
+            return res
+        dlg = EmptySpaceRemovalDialog(
+            doc,
+            self,
+            scope="current_page",
+            target_page_index=st.selected_page_index,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return DocumentEditResult(ok=False, message="Current-page empty-space cleanup cancelled.")
+        return self.remove_empty_space_current_page(selected_region_ids=dlg.selected_region_ids())
+
+    def remove_empty_space_current_page(self, *, selected_region_ids: set[str] | None = None) -> DocumentEditResult:
+        """Compact unused vertical space strictly on the current page (one undoable transaction)."""
+        st = self.container.active_state
+        res = compact_current_page_empty_space(
+            st,
+            st.selected_page_index,
+            selected_region_ids=selected_region_ids,
+            machine=st.active_machine,
+        )
+        if res.ok and res.message.startswith("Empty space removed"):
+            self._clear_all_selection_state()
+        self._apply_edit_result(res, show_dialog=not res.ok)
+        return res
+
+    def open_empty_space_dialog(self) -> DocumentEditResult:
+        """Open interactive Empty-Space Detection & Preview dialog for the entire document."""
+        from ui.dialogs.empty_space_dialog import EmptySpaceRemovalDialog
+
+        st = self.container.active_state
+        doc = ensure_drawing_document(st)
+        if doc is None or not doc.pages:
+            res = DocumentEditResult(ok=False, message="No active document loaded.")
+            self._apply_edit_result(res, show_dialog=True)
+            return res
+        dlg = EmptySpaceRemovalDialog(doc, self, scope="document")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return DocumentEditResult(ok=False, message="Empty-space cleanup cancelled.")
+        return self.remove_empty_space(selected_region_ids=dlg.selected_region_ids())
+
+    def remove_empty_space(self, *, selected_region_ids: set[str] | None = None) -> DocumentEditResult:
         """One-click intelligent vertical empty-space compaction across all document pages."""
         st = self.container.active_state
-        res = compact_document_empty_space(st, machine=st.active_machine)
+        res = compact_document_empty_space(
+            st,
+            selected_region_ids=selected_region_ids,
+            machine=st.active_machine,
+        )
         if res.ok and res.message.startswith("Empty space removed"):
             self._clear_all_selection_state()
         self._apply_edit_result(res, show_dialog=not res.ok)
@@ -1625,11 +1693,45 @@ class HandwritingPreviewPage(BasePage):
     def _refresh_element_list(self) -> None:
         st = self.container.active_state
         doc = st.drawing_document
-        self.element_list.blockSignals(True)
-        self.element_list.clear()
         cat = str(self.category_filter_combo.currentData() or "all")
-        if doc is not None and 0 <= st.selected_page_index < len(doc.pages):
-            dpage = doc.pages[st.selected_page_index]
+        dpage = (
+            doc.pages[st.selected_page_index]
+            if (doc is not None and 0 <= st.selected_page_index < len(doc.pages))
+            else None
+        )
+        sig: tuple = (
+            st.selected_page_index,
+            cat,
+            tuple((tb.id, len(tb.text), getattr(tb, "block_kind", "paragraph")) for tb in dpage.text_blocks)
+            if dpage is not None
+            else (),
+            tuple(tbl.table_id for tbl in getattr(dpage, "table_blocks", []))
+            if dpage is not None
+            else (),
+            tuple(db.diagram_id for db in dpage.diagram_blocks)
+            if dpage is not None
+            else (),
+            tuple(rr.diagram_id for rr in dpage.reserved_regions)
+            if dpage is not None
+            else (),
+        )
+        self.element_list.blockSignals(True)
+        if sig == getattr(self, "_elem_list_sig", None):
+            # Structure unchanged: just highlight the selected item without clearing/rebuilding
+            target = (st.selected_element_kind, st.selected_element_id)
+            matched = -1
+            for row in range(self.element_list.count()):
+                it = self.element_list.item(row)
+                if it is not None and it.data(Qt.ItemDataRole.UserRole) == target:
+                    matched = row
+                    break
+            self.element_list.setCurrentRow(matched)
+            self.element_list.blockSignals(False)
+            return
+
+        self._elem_list_sig = sig
+        self.element_list.clear()
+        if dpage is not None:
             for tb in dpage.text_blocks:
                 bkind = getattr(tb, "block_kind", "paragraph")
                 if cat in {"all", bkind} or (cat == "paragraph" and bkind == "heading"):

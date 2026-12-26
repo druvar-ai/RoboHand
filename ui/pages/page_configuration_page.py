@@ -585,14 +585,25 @@ class PageConfigurationPage(BasePage):
         st.page_config = cfg
         st.dirty = True
 
+        expected_text = st.document_text
+        expected_rev = int(getattr(st, "_text_revision", 0))
+
         def _work():
-            return generate_trajectories_sync(self.container)
+            return generate_trajectories_sync(self.container, text_override=expected_text)
 
         def _done(result) -> None:
+            cur_st = self.container.active_state
+            cur_rev = int(getattr(cur_st, "_text_revision", 0))
+            if cur_rev != expected_rev or cur_st.document_text != expected_text:
+                # Discard stale background synthesis result so newer edits are never overwritten
+                self.status_message.emit(
+                    "Discarded outdated handwriting synthesis result because document text changed."
+                )
+                return
             drawing_doc, trajectories = result
-            self.container.active_state.drawing_document = drawing_doc
-            self.container.active_state.trajectories = trajectories
-            self.container.active_state.dirty = True
+            cur_st.drawing_document = drawing_doc
+            cur_st.trajectories = trajectories
+            cur_st.dirty = True
             self.state_changed.emit()
             self.status_message.emit(
                 f"Generated {trajectories.total_pages} page(s), "
