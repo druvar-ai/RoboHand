@@ -862,20 +862,15 @@ class DocumentImportPage(BasePage):
             QMessageBox.warning(self, "Empty Document", "Extracted text and diagram list are both empty.")
             return
 
-        # Sync user-edited OCR text back to ExtractedDocument pages when form-feed boundaries match
-        if self._last_doc is not None and self._last_doc.pages:
-            segments = reviewed.split("\f")
-            if len(segments) == len(self._last_doc.pages):
-                for pg, seg in zip(self._last_doc.pages, segments):
-                    pg.text = seg.strip("\n")
-                    paras = [p.strip() for p in pg.text.split("\n\n") if p.strip()]
-                    pg.paragraphs = paras if paras else ([pg.text.strip()] if pg.text.strip() else [])
-                self._last_doc.full_text = reviewed
-                self._last_doc.paragraphs = [p for pg in self._last_doc.pages for p in pg.paragraphs]
-                self._last_doc.char_count = len(reviewed)
+        # Sync user-edited OCR/reviewed text back to ExtractedDocument pages & content_blocks
+        if self._last_doc is not None:
+            from core.document.text_sync import reconcile_extracted_document_text
+
+            self._last_doc = reconcile_extracted_document_text(self._last_doc, reviewed)
 
         st = self.container.active_state
         st.document_text = reviewed
+        st._text_revision = int(getattr(st, "_text_revision", 0)) + 1
         st.extracted_document = self._last_doc
         st.detected_diagrams = self._diagrams
         if self._last_doc:

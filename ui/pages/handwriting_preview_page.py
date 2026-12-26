@@ -672,7 +672,7 @@ class HandwritingPreviewPage(BasePage):
             self._refresh_inspector_controls()
             return
 
-        baseline_key = (st.document_text, st.active_profile_id or -1)
+        baseline_key = (st.document_text, st.active_profile_id or -1, int(getattr(st, "_text_revision", 0)))
         if self._initial_baseline_page is None or self._last_baseline_key != baseline_key:
             self._initial_baseline_page = traj.pages[0].model_copy(deep=True)
             self._last_baseline_key = baseline_key
@@ -791,6 +791,7 @@ class HandwritingPreviewPage(BasePage):
         drawing_doc, trajectories = generate_trajectories_sync(self.container)
         st.drawing_document = drawing_doc
         st.trajectories = trajectories
+        st.generated_text_revision = int(getattr(st, "_text_revision", 0))
         st.selected_element_kind = ""
         st.selected_element_id = ""
         current_page = min(max(0, st.selected_page_index), max(0, len(trajectories.pages) - 1))
@@ -1463,7 +1464,11 @@ class HandwritingPreviewPage(BasePage):
         )
         if res.ok and res.message.startswith("Empty space removed"):
             self._clear_all_selection_state()
-        self._apply_edit_result(res, show_dialog=not res.ok)
+            self._apply_edit_result(res, show_dialog=False)
+        elif not res.ok:
+            self._apply_edit_result(res, show_dialog=True)
+        elif res.message:
+            self.status_message.emit(res.message)
         return res
 
     def open_empty_space_dialog(self) -> DocumentEditResult:
@@ -1491,7 +1496,11 @@ class HandwritingPreviewPage(BasePage):
         )
         if res.ok and res.message.startswith("Empty space removed"):
             self._clear_all_selection_state()
-        self._apply_edit_result(res, show_dialog=not res.ok)
+            self._apply_edit_result(res, show_dialog=False)
+        elif not res.ok:
+            self._apply_edit_result(res, show_dialog=True)
+        elif res.message:
+            self.status_message.emit(res.message)
         return res
 
     def _apply_edit_result(self, res: DocumentEditResult, *, show_dialog: bool = True) -> None:

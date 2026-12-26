@@ -19,7 +19,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.container import ServiceContainer
-from core.document.text_sync import sync_document_text_to_drawing
+from core.document.text_sync import (
+    reconcile_extracted_document_text,
+    sync_document_text_to_drawing,
+)
 from core.document.text_validator import (
     TYPOGRAPHIC_SUGGESTIONS,
     normalize_unicode_preserve_text,
@@ -220,6 +223,8 @@ class TextEditorPage(BasePage):
         st = self.container.active_state
         latest_text = self.text_edit.toPlainText()
         st.document_text = latest_text
+        if st.extracted_document is not None:
+            st.extracted_document = reconcile_extracted_document_text(st.extracted_document, latest_text)
         if st.drawing_document is None or not st.drawing_document.pages:
             return True
         res = sync_document_text_to_drawing(
@@ -295,6 +300,8 @@ class TextEditorPage(BasePage):
         st.synthesis_config = cfg
         st.document_text = text
         st._text_revision = int(getattr(st, "_text_revision", 0)) + 1  # type: ignore[attr-defined]
+        if st.extracted_document is not None:
+            st.extracted_document = reconcile_extracted_document_text(st.extracted_document, text)
         # Always flush & validate text -> DrawingDocument synchronization BEFORE navigating Next
         if st.drawing_document is not None and st.drawing_document.pages:
             ok = self.flush_text_sync(force=True)

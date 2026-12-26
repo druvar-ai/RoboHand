@@ -603,6 +603,7 @@ class PageConfigurationPage(BasePage):
             drawing_doc, trajectories = result
             cur_st.drawing_document = drawing_doc
             cur_st.trajectories = trajectories
+            cur_st.generated_text_revision = expected_rev
             cur_st.dirty = True
             self.state_changed.emit()
             self.status_message.emit(

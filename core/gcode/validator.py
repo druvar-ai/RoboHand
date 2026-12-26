@@ -20,7 +20,11 @@ _BOOK_THICKNESS_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _PAGE_BOOK_COMMENT_RE = re.compile(
-    r"^;\s*---\s*BEGIN PAGE\s+\d+\s*\(Book=([+-]?\d+(?:\.\d+)?)\s*mm",
+    r"^;\s*---\s*BEGIN PAGE\s+(\d+)\s*\(Book=([+-]?\d+(?:\.\d+)?)\s*mm",
+    re.IGNORECASE,
+)
+_PAGE_ANY_COMMENT_RE = re.compile(
+    r"^;\s*---\s*BEGIN PAGE\s+(\d+)",
     re.IGNORECASE,
 )
 
@@ -234,13 +238,22 @@ class GCodeValidator:
         xs: list[float] = []
         ys: list[float] = []
         zs: list[float] = []
+        cur_page_num: int = 1
+        cur_block_label: str = ""
 
         for line_idx, raw_line in enumerate(lines, start=1):
+            stripped_raw = raw_line.strip()
+            if stripped_raw.startswith(";"):
+                m_pg_any = _PAGE_ANY_COMMENT_RE.match(stripped_raw)
+                if m_pg_any:
+                    cur_page_num = int(m_pg_any.group(1))
+                elif "Section" in stripped_raw or "Pass" in stripped_raw or "Block" in stripped_raw:
+                    cur_block_label = stripped_raw.lstrip(";").strip()[:80]
             if book_thickness_mm is None and raw_line.lstrip().startswith(";"):
-                m_pg_bt = _PAGE_BOOK_COMMENT_RE.match(raw_line.strip())
+                m_pg_bt = _PAGE_BOOK_COMMENT_RE.match(stripped_raw)
                 if m_pg_bt:
                     try:
-                        eff_book_mm = float(m_pg_bt.group(1))
+                        eff_book_mm = float(m_pg_bt.group(2))
                         (
                             raised_surface,
                             surface_checks_active,
@@ -702,21 +715,48 @@ class GCodeValidator:
                 # While pen is down, coordinates MUST stay inside usable writing area
                 if is_pen_down_now and new_x is not None and new_y is not None:
                     if not machine.is_point_within_usable_bounds(new_x, new_y):
+                        px_tip = new_x + machine.pen_offset_x_mm
+                        py_tip = new_y + machine.pen_offset_y_mm
+                        origin_ctx = f" | Origin: {cur_block_label}" if cur_block_label else ""
                         errors.append(
                             ValidationIssue(
                                 severity="ERROR",
                                 line_number=line_idx,
                                 code="OUT_OF_USABLE_BOUNDS",
                                 message=(
-                                    f"Pen-down coordinate ({new_x:.2f}, {new_y:.2f}) exceeds usable "
-                                    f"writing bounds X[{machine.usable_min_x_mm:.1f}, {machine.usable_max_x_mm:.1f}] "
-                                    f"Y[{machine.usable_min_y_mm:.1f}, {machine.usable_max_y_mm:.1f}]."
+                                    f"Page {cur_page_num} [writing]: nozzle ({new_x:.2f}, {new_y:.2f}) "
+                                    f"[pen-tip ({px_tip:.2f}, {py_tip:.2f})] exceeds usable printer limits "
+                                    f"X[{machine.usable_min_x_mm:.1f}, {machine.usable_max_x_mm:.1f}] "
+                                    f"Y[{machine.usable_min_y_mm:.1f}, {machine.usable_max_y_mm:.1f}]{origin_ctx}."
                                 ),
                                 raw_line=raw_line,
                             )
                         )
                     elif norm_cmd == "G1":
                         pen_down_moves += 1
+                elif not is_pen_down_now and new_x is not None and new_y is not None:
+                    # Also report travel moves exceeding usable bounds as clear diagnostic warnings/errors
+                    # when they fall outside physical bed (OUT_OF_BED_X/Y already emitted above).
+                    if not machine.is_point_within_usable_bounds(new_x, new_y) and (
+                        new_x < 0.0 or new_x > machine.bed_width_mm or new_y < 0.0 or new_y > machine.bed_depth_mm
+                    ):
+                        px_tip = new_x + machine.pen_offset_x_mm
+                        py_tip = new_y + machine.pen_offset_y_mm
+                        origin_ctx = f" | Origin: {cur_block_label}" if cur_block_label else ""
+                        errors.append(
+                            ValidationIssue(
+                                severity="ERROR",
+                                line_number=line_idx,
+                                code="TRAVEL_OUT_OF_USABLE_BOUNDS",
+                                message=(
+                                    f"Page {cur_page_num} [travel]: nozzle ({new_x:.2f}, {new_y:.2f}) "
+                                    f"[pen-tip ({px_tip:.2f}, {py_tip:.2f})] exceeds usable printer limits "
+                                    f"X[{machine.usable_min_x_mm:.1f}, {machine.usable_max_x_mm:.1f}] "
+                                    f"Y[{machine.usable_min_y_mm:.1f}, {machine.usable_max_y_mm:.1f}]{origin_ctx}."
+                                ),
+                                raw_line=raw_line,
+                            )
+                        )
                 if new_x is not None and new_y is not None and new_z is not None:
                     env_ok, env_msg = ps_for_env.check_tool_collision_envelope(
                         new_x,
@@ -830,6 +870,10 @@ class GCodeValidator:
         *,
         paper_width_mm: float | None = None,
         paper_height_mm: float | None = None,
+        margin_left_mm: float = 0.0,
+        margin_right_mm: float = 0.0,
+        margin_top_mm: float = 0.0,
+        margin_bottom_mm: float = 0.0,
         orientation: str = "portrait",
         is_multipass: bool = False,
         book_thickness_mm: float | None = None,
@@ -900,20 +944,76 @@ class GCodeValidator:
             failures.append(f"Check 3 failed: Notebook dimensions ({pw} x {ph} mm) are invalid.")
 
         # 4. Writing area / notebook fits within printer travel (single-pass or planned multi-pass)
+        # When page margins are supplied, check the actual writable region (inside margins) rather
+        # than requiring the unmargined physical sheet corner (paper_x=0, paper_y=0) to be reachable
+        # by the pen tip. Callers that omit margins keep the strict full-sheet footprint check.
         ux0, uy0, ux1, uy1 = machine.effective_usable_bounds()
-        nx0, ny0, nx1, ny1 = paper_footprint_nozzle_bounds(
+        ox_eff = machine.origin_x_mm + machine.paper_start_x_mm
+        oy_eff = machine.origin_y_mm + machine.paper_start_y_mm
+        full_nx0, full_ny0, full_nx1, full_ny1 = paper_footprint_nozzle_bounds(
             paper_width_mm=pw,
             paper_height_mm=ph,
-            origin_x_mm=machine.origin_x_mm + machine.paper_start_x_mm,
-            origin_y_mm=machine.origin_y_mm + machine.paper_start_y_mm,
+            origin_x_mm=ox_eff,
+            origin_y_mm=oy_eff,
             pen_offset_x_mm=machine.pen_offset_x_mm,
             pen_offset_y_mm=machine.pen_offset_y_mm,
             orientation=orientation,
         )
-        if nx0 < ux0 - 1e-3 or nx1 > ux1 + 1e-3 or (not is_multipass and (ny0 < uy0 - 1e-3 or ny1 > uy1 + 1e-3)):
+        ml = max(0.0, float(margin_left_mm))
+        mr = max(0.0, float(margin_right_mm))
+        mt = max(0.0, float(margin_top_mm))
+        mb = max(0.0, float(margin_bottom_mm))
+        has_margins = (ml > 0.0 or mr > 0.0 or mt > 0.0 or mb > 0.0) and (ml + mr < pw) and (mt + mb < ph)
+        if has_margins:
+            from core.geometry.transforms import paper_to_machine_point
+
+            write_corners = [
+                paper_to_machine_point(
+                    cx,
+                    cy,
+                    paper_width_mm=pw,
+                    paper_height_mm=ph,
+                    origin_x_mm=ox_eff,
+                    origin_y_mm=oy_eff,
+                    pen_offset_x_mm=machine.pen_offset_x_mm,
+                    pen_offset_y_mm=machine.pen_offset_y_mm,
+                    orientation=orientation,
+                )
+                for cx, cy in (
+                    (ml, mt),
+                    (pw - mr, mt),
+                    (pw - mr, ph - mb),
+                    (ml, ph - mb),
+                )
+            ]
+            nx0 = round(min(c.x for c in write_corners), 3)
+            ny0 = round(min(c.y for c in write_corners), 3)
+            nx1 = round(max(c.x for c in write_corners), 3)
+            ny1 = round(max(c.y for c in write_corners), 3)
+            region_label = "writable margin box (nozzle)"
+        else:
+            nx0, ny0, nx1, ny1 = full_nx0, full_ny0, full_nx1, full_ny1
+            region_label = "nozzle travel (full sheet)"
+
+        x_oob = nx0 < ux0 - 1e-3 or nx1 > ux1 + 1e-3
+        y_oob = (not is_multipass) and (ny0 < uy0 - 1e-3 or ny1 > uy1 + 1e-3)
+        if x_oob or y_oob:
+            hints: list[str] = []
+            if x_oob:
+                hints.append(
+                    f"X[{nx0:.1f}, {nx1:.1f}] outside X[{ux0:.1f}, {ux1:.1f}] "
+                    f"(origin_x={machine.origin_x_mm:.1f}, pen_offset_x={machine.pen_offset_x_mm:+.1f})"
+                )
+            if y_oob:
+                hints.append(
+                    f"Y[{ny0:.1f}, {ny1:.1f}] outside Y[{uy0:.1f}, {uy1:.1f}] "
+                    f"(paper height {ph:.1f} mm exceeds single-pass Y travel {uy1 - uy0:.1f} mm; "
+                    "enable multi-pass Y repositioning or use a smaller page size)"
+                )
             failures.append(
-                f"Check 4 failed: Transformed nozzle travel X[{nx0:.1f}, {nx1:.1f}] Y[{ny0:.1f}, {ny1:.1f}] "
-                f"exceeds usable printer limits X[{ux0:.1f}, {ux1:.1f}] Y[{uy0:.1f}, {uy1:.1f}]."
+                f"Check 4 failed: Transformed {region_label} X[{nx0:.1f}, {nx1:.1f}] Y[{ny0:.1f}, {ny1:.1f}] "
+                f"exceeds usable printer limits X[{ux0:.1f}, {ux1:.1f}] Y[{uy0:.1f}, {uy1:.1f}]. "
+                + " | ".join(hints)
             )
 
         # 5, 6, 7. Pen-down, pen-up, safe Z, and nozzle clearance safety

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.container import ServiceContainer
 from core.diagram.diagram_models import DrawingDocument
+from core.document.text_sync import reconcile_extracted_document_text
 from core.geometry.strokes import DocumentTrajectories
 from core.handwriting.page_config import PageConfig
 from core.handwriting.synthesizer import SynthesisConfig
@@ -68,25 +69,44 @@ def generate_trajectories_sync(
     extracted_doc = st.extracted_document
     diagrams = st.detected_diagrams
 
+    norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    has_tables = bool(extracted_doc is not None and extracted_doc.all_tables())
     has_structured_doc = extracted_doc is not None and (
-        bool(extracted_doc.all_tables()) or any(pg.content_blocks for pg in extracted_doc.pages)
+        has_tables or any(pg.content_blocks for pg in extracted_doc.pages)
     )
-    if diagrams or has_structured_doc:
+
+    if extracted_doc is not None:
+        norm_extracted = extracted_doc.full_text.replace("\r\n", "\n").replace("\r", "\n")
+        if norm_extracted != norm_text:
+            # User edited/deleted text relative to the original imported document.
+            # Reconcile prose strictly from the committed text so stale imported
+            # content_blocks or pg.text can NEVER reappear during generation.
+            extracted_doc = reconcile_extracted_document_text(extracted_doc, norm_text)
+            st.extracted_document = extracted_doc
+
+    if not norm_text.strip() and not diagrams and not has_tables:
+        empty_traj = DocumentTrajectories(pages=[], seed=cfg.seed)
+        empty_doc = DrawingDocument(pages=[], seed=cfg.seed, profile_name=profile.name if profile else "Default")
+        st.mark_gcode_outdated("Document text cleared.")
+        return empty_doc, empty_traj
+
+    if diagrams or has_tables or (has_structured_doc and extracted_doc is not None and extracted_doc.full_text.replace("\r\n", "\n").replace("\r", "\n") == norm_text):
         drawing_doc = container.layout_engine.build_drawing_document(
             document=extracted_doc,
-            text_fallback=text,
+            text_fallback=norm_text,
             diagrams=diagrams,
             profile=profile,
             config=cfg,
         )
         traj = drawing_doc.to_document_trajectories()
     else:
-        traj = container.synthesizer.synthesize(text, profile=profile, config=cfg)
+        traj = container.synthesizer.synthesize(norm_text, profile=profile, config=cfg)
         drawing_doc = DrawingDocument.from_document_trajectories(
             traj,
             draw_ruled_lines=cfg.draw_ruled_lines,
         )
 
+    st.generated_text_revision = int(getattr(st, "_text_revision", 0))
     st.mark_gcode_outdated("Handwriting or layout regenerated.")
     return drawing_doc, traj
 

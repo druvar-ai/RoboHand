@@ -73,12 +73,24 @@ class CompactPageThumbnailWidget(QWidget):
         selected_kind: str = "",
         selected_id: str = "",
     ) -> None:
+        hw_first_y = (
+            round(drawing_page.handwriting_strokes[0].points[0].y, 2)
+            if drawing_page is not None and drawing_page.handwriting_strokes and drawing_page.handwriting_strokes[0].points
+            else 0.0
+        )
+        hw_last_y = (
+            round(drawing_page.handwriting_strokes[-1].points[-1].y, 2)
+            if drawing_page is not None and drawing_page.handwriting_strokes and drawing_page.handwriting_strokes[-1].points
+            else 0.0
+        )
         geom_sig = (
             (
                 id(drawing_page.handwriting_strokes),
                 id(drawing_page.diagram_strokes),
                 len(drawing_page.handwriting_strokes),
                 len(drawing_page.diagram_strokes),
+                hw_first_y,
+                hw_last_y,
             )
             if drawing_page is not None
             else (
@@ -86,6 +98,8 @@ class CompactPageThumbnailWidget(QWidget):
                 len(page_traj.strokes) if page_traj is not None else 0,
                 0,
                 0,
+                0.0,
+                0.0,
             )
         )
         geom_changed = geom_sig != self._cached_geom_sig

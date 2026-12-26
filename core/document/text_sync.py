@@ -28,6 +28,85 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def reconcile_extracted_document_text(extracted_doc: Any, edited_text: str) -> Any:
+    """Return a copy of ``extracted_doc`` whose prose text matches ``edited_text``.
+
+    Guarantees that edits/deletions made in TextEditorPage or DocumentImportPage
+    replace original imported ``content_blocks`` and ``pg.text`` so stale imported
+    text can never reappear during downstream handwriting layout generation.
+    Diagram and table blocks are preserved.
+    """
+    from core.diagram.diagram_models import DocumentContentBlock
+
+    norm = _normalize_newlines(edited_text)
+    doc = extracted_doc.model_copy(deep=True)
+    if not doc.pages:
+        doc.full_text = norm
+        doc.paragraphs = [p.strip() for p in norm.split("\n\n") if p.strip()]
+        doc.char_count = len(norm)
+        return doc
+
+    segments = norm.split("\f")
+    if len(segments) == len(doc.pages):
+        for pg, seg in zip(doc.pages, segments):
+            seg_clean = seg.strip("\n")
+            pg.text = seg_clean
+            paras = [p.strip() for p in seg_clean.split("\n\n") if p.strip()]
+            pg.paragraphs = paras if paras else ([seg_clean.strip()] if seg_clean.strip() else [])
+
+            non_text_blocks = [b for b in pg.content_blocks if b.block_type != "text"]
+            new_blocks: list[DocumentContentBlock] = []
+            if seg_clean.strip():
+                new_blocks.append(
+                    DocumentContentBlock(
+                        block_type="text",
+                        block_kind="paragraph",
+                        page_number=pg.page_number,
+                        y_order=0.0,
+                        text=seg_clean,
+                    )
+                )
+            new_blocks.extend(non_text_blocks)
+            # Keep original relative ordering when non-text blocks sit below text
+            pg.content_blocks = new_blocks
+    else:
+        # Single-stream or altered page-break count: put all edited prose into page 1
+        # and clear stale prose from remaining pages while preserving diagrams/tables.
+        for idx, pg in enumerate(doc.pages):
+            non_text_blocks = [b for b in pg.content_blocks if b.block_type != "text"]
+            if idx == 0:
+                seg_clean = norm.strip("\n")
+                pg.text = seg_clean
+                paras = [p.strip() for p in seg_clean.split("\n\n") if p.strip()]
+                pg.paragraphs = paras if paras else ([seg_clean.strip()] if seg_clean.strip() else [])
+                new_blocks: list[DocumentContentBlock] = []
+                if seg_clean.strip():
+                    new_blocks.append(
+                        DocumentContentBlock(
+                            block_type="text",
+                            block_kind="paragraph",
+                            page_number=pg.page_number,
+                            y_order=0.0,
+                            text=seg_clean,
+                        )
+                    )
+                new_blocks.extend(non_text_blocks)
+                pg.content_blocks = new_blocks
+            else:
+                pg.text = ""
+                pg.paragraphs = []
+                pg.content_blocks = non_text_blocks
+
+    doc.full_text = norm
+    doc.paragraphs = [p for pg in doc.pages for p in pg.paragraphs]
+    doc.char_count = len(norm)
+    return doc
+
+
 @dataclass(frozen=True)
 class TextSyncResult:
     """Summary of one targeted text -> DrawingDocument synchronization."""

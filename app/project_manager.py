@@ -63,6 +63,8 @@ class ActiveProjectState:
     preview_approved: bool = False
     gcode_outdated: bool = False
     gcode_outdated_reason: str = ""
+    _text_revision: int = 0
+    generated_text_revision: int = -1
     editor_undo_stack: list[dict[str, Any]] = field(default_factory=list)
     editor_redo_stack: list[dict[str, Any]] = field(default_factory=list)
     dirty: bool = False
@@ -199,6 +201,8 @@ class ProjectManager:
             "preview_approved": bool(state.preview_approved),
             "gcode_outdated": bool(state.gcode_outdated),
             "gcode_outdated_reason": str(state.gcode_outdated_reason),
+            "text_revision": int(getattr(state, "_text_revision", 0)),
+            "generated_text_revision": int(getattr(state, "generated_text_revision", -1)),
             "editor_undo_stack": state.editor_undo_stack[-20:],
             "editor_redo_stack": state.editor_redo_stack[-20:],
             "saved_at": datetime.now(timezone.utc).isoformat(),
@@ -284,6 +288,8 @@ class ProjectManager:
             "preview_approved": bool(state.preview_approved),
             "gcode_outdated": bool(state.gcode_outdated),
             "gcode_outdated_reason": str(state.gcode_outdated_reason),
+            "text_revision": int(getattr(state, "_text_revision", 0)),
+            "generated_text_revision": int(getattr(state, "generated_text_revision", -1)),
         }
         target = self.autosave_file_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -393,6 +399,8 @@ class ProjectManager:
             preview_approved=bool(raw.get("preview_approved", False)),
             gcode_outdated=bool(raw.get("gcode_outdated", True)),
             gcode_outdated_reason=str(raw.get("gcode_outdated_reason", "Recovered from autosave snapshot.")),
+            _text_revision=int(raw.get("text_revision", 0) or 0),
+            generated_text_revision=int(raw.get("generated_text_revision", -1)),
             dirty=True,
         )
 
@@ -529,6 +537,8 @@ class ProjectManager:
             preview_approved=bool(manifest.get("preview_approved", False)),
             gcode_outdated=bool(manifest.get("gcode_outdated", False)),
             gcode_outdated_reason=str(manifest.get("gcode_outdated_reason", "") or ""),
+            _text_revision=int(manifest.get("text_revision", 0) or 0),
+            generated_text_revision=int(manifest.get("generated_text_revision", -1)),
             editor_undo_stack=list(manifest.get("editor_undo_stack", []) or []),
             editor_redo_stack=list(manifest.get("editor_redo_stack", []) or []),
             dirty=False,

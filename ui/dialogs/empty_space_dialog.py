@@ -136,6 +136,7 @@ class EmptySpaceRemovalDialog(QDialog):
         self.setWindowTitle(f"Remove Empty Space – {title_suffix} (Preview)")
         self.resize(760, 500)
         self._doc = doc
+        self._is_updating_preview = False
         all_regs = detect_empty_space_regions(doc)
         self._regions = (
             [r for r in all_regs if r.page_index == self._target_page_index]
@@ -158,13 +159,20 @@ class EmptySpaceRemovalDialog(QDialog):
         left = QVBoxLayout()
         self.region_list = QListWidget()
         for reg in self._regions:
-            item = QListWidgetItem(
-                reg.description + (" [unsafe — reserved region]" if not reg.safe_to_remove else "")
+            trailing_only_note = (
+                self._scope == "current_page" and reg.kind == "trailing_space"
             )
+            selectable = reg.safe_to_remove and not trailing_only_note
+            suffix = ""
+            if not reg.safe_to_remove:
+                suffix = " [unsafe — reserved region]"
+            elif trailing_only_note:
+                suffix = " [info — use Entire Document to pull content up]"
+            item = QListWidgetItem(reg.description + suffix)
             item.setData(Qt.ItemDataRole.UserRole, reg.region_id)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if reg.safe_to_remove else Qt.CheckState.Unchecked)
-            if not reg.safe_to_remove:
+            item.setCheckState(Qt.CheckState.Checked if selectable else Qt.CheckState.Unchecked)
+            if not selectable:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
             self.region_list.addItem(item)
         self.region_list.itemChanged.connect(self._update_preview)
@@ -229,52 +237,78 @@ class EmptySpaceRemovalDialog(QDialog):
         self._update_preview()
 
     def _update_preview(self) -> None:
-        chosen = self.selected_region_ids()
-        row = self.region_list.currentRow()
-        pg_idx = self._regions[row].page_index if (0 <= row < len(self._regions)) else 0
-        pg = self._doc.pages[pg_idx] if (0 <= pg_idx < len(self._doc.pages)) else None
-        self.preview_canvas.set_data(pg, self._regions, chosen)
+        if self._is_updating_preview:
+            return
+        self._is_updating_preview = True
+        try:
+            chosen = self.selected_region_ids()
+            row = self.region_list.currentRow()
+            pg_idx = self._regions[row].page_index if (0 <= row < len(self._regions)) else self._target_page_index
+            pg = self._doc.pages[pg_idx] if (0 <= pg_idx < len(self._doc.pages)) else None
+            self.preview_canvas.set_data(pg, self._regions, chosen)
 
-        if self._scope == "current_page":
-            ok, changed, msg, _new_pg, moved = compute_compacted_page(
-                self._doc.pages[self._target_page_index],
+            if self._scope == "current_page":
+                ok, changed, msg, _new_pg, moved = compute_compacted_page(
+                    self._doc.pages[self._target_page_index],
+                    selected_region_ids=chosen,
+                    page_regions=self._regions,
+                )
+                if not self._regions:
+                    self.summary_lbl.setText(
+                        f"No eligible empty regions detected on Page {self._target_page_index + 1}."
+                    )
+                    self.btn_apply.setEnabled(False)
+                elif not chosen:
+                    self.summary_lbl.setText(
+                        "No regions selected. Check at least one eligible region or click Select All."
+                    )
+                    self.btn_apply.setEnabled(False)
+                elif not ok:
+                    self.summary_lbl.setText(f"Cannot safely apply: {msg}")
+                    self.btn_apply.setEnabled(False)
+                elif not changed:
+                    self.summary_lbl.setText(msg)
+                    self.btn_apply.setEnabled(False)
+                else:
+                    self.summary_lbl.setText(
+                        f"Preview result (Page {self._target_page_index + 1} only): {msg} "
+                        "Other pages untouched. Single undo step."
+                    )
+                    self.btn_apply.setEnabled(True)
+                return
+
+            if not self._regions:
+                self.summary_lbl.setText(
+                    f"No eligible empty regions detected across {len(self._doc.pages)} page(s)."
+                )
+                self.btn_apply.setEnabled(False)
+                return
+
+            ok, changed, msg, new_doc, moved, removed = compute_compacted_document(
+                self._doc,
                 selected_region_ids=chosen,
+                all_regions=self._regions,
             )
             if not chosen:
-                self.summary_lbl.setText("No regions selected. Original page will remain unchanged.")
+                self.summary_lbl.setText(
+                    "No regions selected. Check at least one eligible region or click Select All."
+                )
                 self.btn_apply.setEnabled(False)
             elif not ok:
                 self.summary_lbl.setText(f"Cannot safely apply: {msg}")
                 self.btn_apply.setEnabled(False)
-            elif not changed:
+            elif not changed or new_doc is None:
                 self.summary_lbl.setText(msg)
                 self.btn_apply.setEnabled(False)
             else:
                 self.summary_lbl.setText(
-                    f"Preview result (Page {self._target_page_index + 1} only): {msg} "
-                    "Other pages untouched. Single undo step."
+                    f"Preview result: {len(self._doc.pages)} page(s) → {len(new_doc.pages)} page(s) "
+                    f"({removed} blank page(s) removed, {moved} unit(s) repositioned). "
+                    "Zero overlaps, zero distortion, single undo step."
                 )
                 self.btn_apply.setEnabled(True)
-            return
-
-        ok, changed, msg, new_doc, moved, removed = compute_compacted_document(
-            self._doc,
-            selected_region_ids=chosen,
-            all_regions=self._regions,
-        )
-        if not chosen:
-            self.summary_lbl.setText("No regions selected. Original document will remain unchanged.")
+        except Exception as exc:
+            self.summary_lbl.setText(f"Preview error (document unchanged): {exc}")
             self.btn_apply.setEnabled(False)
-        elif not ok:
-            self.summary_lbl.setText(f"Cannot safely apply: {msg}")
-            self.btn_apply.setEnabled(False)
-        elif not changed or new_doc is None:
-            self.summary_lbl.setText(msg)
-            self.btn_apply.setEnabled(False)
-        else:
-            self.summary_lbl.setText(
-                f"Preview result: {len(self._doc.pages)} page(s) → {len(new_doc.pages)} page(s) "
-                f"({removed} blank page(s) removed, {moved} unit(s) repositioned). "
-                "Zero overlaps, zero distortion, single undo step."
-            )
-            self.btn_apply.setEnabled(True)
+        finally:
+            self._is_updating_preview = False
