@@ -250,6 +250,7 @@ class HandwritingSynthesizer:
         extracted_glyphs_used = 0
         fallback_glyphs_used = 0
         missing_characters: set[str] = set()
+        word_seq = 0
         connected_pairs = 0
         total_within_word_pairs = 0
         char_widths_mm: list[float] = []
@@ -431,7 +432,13 @@ class HandwritingSynthesizer:
                             line_slope_tan=line_slope_tan,
                             wave_phase=wave_phase,
                         )
-                        cur_page_strokes.extend(word_stats["strokes"])
+                        word_seq += 1
+                        wid = f"p{len(pages)}_w{word_seq}"
+                        tagged_strokes = [
+                            s.model_copy(update={"word_id": wid})
+                            for s in word_stats["strokes"]
+                        ]
+                        cur_page_strokes.extend(tagged_strokes)
                         cursor_x = word_stats["end_x"]
                         extracted_glyphs_used += word_stats["extracted"]
                         fallback_glyphs_used += word_stats["fallback"]

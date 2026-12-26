@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
 )
 
@@ -44,6 +48,8 @@ class TextEditorPage(BasePage):
         self._sync_timer.setInterval(220)
         self._sync_timer.timeout.connect(self.flush_text_sync)
         self._pending_sync = False
+        self._search_matches: list[tuple[int, int]] = []
+        self._search_index: int = -1
 
         import_btn = QPushButton("Import Document...")
         import_btn.setProperty("secondary", True)
@@ -60,8 +66,53 @@ class TextEditorPage(BasePage):
 
         body = QHBoxLayout()
 
-        # Left: text editor & validation issues
+        # Left: compact integrated Find bar + text editor & validation issues
         left_col = QVBoxLayout()
+
+        self._find_bar = QFrame()
+        self._find_bar.setObjectName("Card")
+        fb_lay = QHBoxLayout(self._find_bar)
+        fb_lay.setContentsMargins(8, 4, 8, 4)
+        fb_lay.setSpacing(6)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search document...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._on_search_query_changed)
+        self.search_input.installEventFilter(self)
+
+        self.search_prev_btn = QPushButton("↑")
+        self.search_prev_btn.setProperty("secondary", True)
+        self.search_prev_btn.setFixedWidth(30)
+        self.search_prev_btn.setToolTip("Previous match (Shift+Enter)")
+        self.search_prev_btn.setEnabled(False)
+        self.search_prev_btn.clicked.connect(self.find_previous)
+
+        self.search_next_btn = QPushButton("↓")
+        self.search_next_btn.setProperty("secondary", True)
+        self.search_next_btn.setFixedWidth(30)
+        self.search_next_btn.setToolTip("Next match (Enter)")
+        self.search_next_btn.setEnabled(False)
+        self.search_next_btn.clicked.connect(self.find_next)
+
+        self.search_count_label = QLabel("0 of 0")
+        self.search_count_label.setMinimumWidth(52)
+        self.search_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.search_close_btn = QPushButton("×")
+        self.search_close_btn.setProperty("secondary", True)
+        self.search_close_btn.setFixedWidth(30)
+        self.search_close_btn.setToolTip("Close search (Esc)")
+        self.search_close_btn.clicked.connect(self.close_search)
+
+        fb_lay.addWidget(self.search_input, 1)
+        fb_lay.addWidget(self.search_prev_btn)
+        fb_lay.addWidget(self.search_next_btn)
+        fb_lay.addWidget(self.search_count_label)
+        fb_lay.addWidget(self.search_close_btn)
+        self._find_bar.setVisible(False)
+        left_col.addWidget(self._find_bar)
+
         self.text_edit = QPlainTextEdit()
         self.text_edit.setPlaceholderText(
             "Enter text to convert to personalized handwriting...\n"
@@ -69,6 +120,10 @@ class TextEditorPage(BasePage):
         )
         self.text_edit.textChanged.connect(self._on_text_changed)
         left_col.addWidget(self.text_edit, 3)
+
+        self._shortcut_find = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
+        self._shortcut_find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._shortcut_find.activated.connect(self.open_search)
 
         self.diagram_summary_lbl = QLabel("Diagrams attached: 0 (Text-only layout)")
         self.diagram_summary_lbl.setWordWrap(True)
@@ -210,6 +265,149 @@ class TextEditorPage(BasePage):
         if st.drawing_document is not None and st.drawing_document.pages:
             self._pending_sync = True
             self._sync_timer.start()
+        if self._find_bar.isVisible() and self.search_input.text():
+            self._refresh_search_matches(preserve_position=True)
+
+    # ------------------------------------------------------------------ Full-document Find/Search (Ctrl+Shift+F)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.search_input and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            if key == Qt.Key.Key_Escape:
+                self.close_search()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self.find_previous()
+                else:
+                    self.find_next()
+                return True
+        return super().eventFilter(watched, event)
+
+    def open_search(self) -> None:
+        """Show and focus the integrated Find bar without modifying document state."""
+        if not self._find_bar.isVisible():
+            self._find_bar.setVisible(True)
+        self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_input.selectAll()
+        if self.search_input.text():
+            self._refresh_search_matches(preserve_position=True)
+
+    def close_search(self) -> None:
+        """Hide the Find bar and clear temporary extra-selection highlights cleanly."""
+        self._find_bar.setVisible(False)
+        self._search_matches.clear()
+        self._search_index = -1
+        self.search_count_label.setText("0 of 0")
+        self.search_prev_btn.setEnabled(False)
+        self.search_next_btn.setEnabled(False)
+        self.text_edit.setExtraSelections([])
+        self.text_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    @staticmethod
+    def _find_literal_matches(text: str, query: str) -> list[tuple[int, int]]:
+        """Case-insensitive literal substring search across the entire document text."""
+        if not query:
+            return []
+        hay = text.lower()
+        needle = query.lower()
+        n_len = len(needle)
+        if n_len == 0:
+            return []
+        matches: list[tuple[int, int]] = []
+        pos = 0
+        while True:
+            idx = hay.find(needle, pos)
+            if idx < 0:
+                break
+            matches.append((idx, idx + n_len))
+            pos = idx + n_len
+        return matches
+
+    def _on_search_query_changed(self, _text: str) -> None:
+        self._refresh_search_matches(preserve_position=False)
+
+    def _refresh_search_matches(self, *, preserve_position: bool = False) -> None:
+        query = self.search_input.text()
+        prev_start = (
+            self._search_matches[self._search_index][0]
+            if (preserve_position and 0 <= self._search_index < len(self._search_matches))
+            else -1
+        )
+        matches = self._find_literal_matches(self.text_edit.toPlainText(), query)
+        self._search_matches = matches
+        total = len(matches)
+        if total == 0:
+            self._search_index = -1
+            self.search_count_label.setText("0 of 0")
+            self.search_prev_btn.setEnabled(False)
+            self.search_next_btn.setEnabled(False)
+            self.text_edit.setExtraSelections([])
+            return
+
+        if preserve_position and prev_start >= 0:
+            # Pick the first match at or after previous position, else nearest remaining match
+            new_idx = next((i for i, (s, _e) in enumerate(matches) if s >= prev_start), total - 1)
+            self._search_index = new_idx
+        else:
+            self._search_index = 0
+
+        self.search_prev_btn.setEnabled(True)
+        self.search_next_btn.setEnabled(True)
+        self._apply_search_highlights(scroll_to_current=not preserve_position)
+
+    def _apply_search_highlights(self, *, scroll_to_current: bool = True) -> None:
+        total = len(self._search_matches)
+        if total == 0 or not (0 <= self._search_index < total):
+            self.search_count_label.setText("0 of 0")
+            self.text_edit.setExtraSelections([])
+            return
+
+        self.search_count_label.setText(f"{self._search_index + 1} of {total}")
+        doc = self.text_edit.document()
+        other_fmt = QTextCharFormat()
+        other_fmt.setBackground(QColor(255, 235, 130, 170))
+        other_fmt.setForeground(QColor("#111827"))
+
+        cur_fmt = QTextCharFormat()
+        cur_fmt.setBackground(QColor(255, 165, 60, 225))
+        cur_fmt.setForeground(QColor("#111827"))
+
+        extras: list[QTextEdit.ExtraSelection] = []
+        active_cursor: QTextCursor | None = None
+        for i, (start, end) in enumerate(self._search_matches):
+            sel = QTextEdit.ExtraSelection()
+            c = QTextCursor(doc)
+            c.setPosition(start)
+            c.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            sel.cursor = c
+            sel.format = cur_fmt if i == self._search_index else other_fmt
+            extras.append(sel)
+            if i == self._search_index:
+                active_cursor = c
+
+        self.text_edit.setExtraSelections(extras)
+        if scroll_to_current and active_cursor is not None:
+            rect = self.text_edit.cursorRect(active_cursor)
+            vp_h = self.text_edit.viewport().height()
+            sb = self.text_edit.verticalScrollBar()
+            if rect.top() < 0 or rect.bottom() > vp_h:
+                sb.setValue(sb.value() + rect.top() - max(0, vp_h // 3))
+
+    def find_next(self) -> None:
+        """Advance to the next match (wrapping to the first after the last)."""
+        if not self._search_matches:
+            return
+        self._search_index = (self._search_index + 1) % len(self._search_matches)
+        self._apply_search_highlights(scroll_to_current=True)
+
+    def find_previous(self) -> None:
+        """Move to the previous match (wrapping to the last before the first)."""
+        if not self._search_matches:
+            return
+        self._search_index = (self._search_index - 1) % len(self._search_matches)
+        self._apply_search_highlights(scroll_to_current=True)
 
     def flush_text_sync(self, *, force: bool = False) -> bool:
         """Commit pending text edits into DrawingDocument & trajectories atomically.

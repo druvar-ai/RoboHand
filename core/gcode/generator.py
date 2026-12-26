@@ -657,10 +657,11 @@ class GCodeGenerator:
         ps = machine.paper_surface
         first_stroke = True
 
-        for stroke in page.strokes:
-            if len(stroke.points) < 2:
-                continue
+        valid_strokes = [s for s in page.strokes if len(s.points) >= 2]
+        prev_word_id: str | None = None
+        pen_is_down = False
 
+        for s_idx, stroke in enumerate(valid_strokes):
             mapped_pts = [
                 paper_to_machine_point(
                     pt.x,
@@ -678,7 +679,7 @@ class GCodeGenerator:
 
             # Enforce collision envelope for travel & pen-down points before emitting commands
             for idx_pt, m_pt in enumerate(mapped_pts):
-                z_chk = z_up if idx_pt == 0 else z_down
+                z_chk = z_up if (idx_pt == 0 and not pen_is_down) else z_down
                 env_ok, env_msg = ps.check_tool_collision_envelope(
                     m_pt.x,
                     m_pt.y,
@@ -703,34 +704,61 @@ class GCodeGenerator:
                         f"Unsafe nozzle Z ({z_chk:.2f} mm) relative to book surface ({surface_z_mm:.2f} mm)."
                     )
 
-            start_pt = mapped_pts[0]
-            # Rapid travel while pen is UP (first stroke approaches at z_safe, then lowers to z_up)
-            travel_len += last_xy.distance_to(start_pt)
-            cmds.append(f"G0 X{start_pt.x:.{dp}f} Y{start_pt.y:.{dp}f} F{travel_f:.0f}")
-            if first_stroke:
-                cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
-                z_travel += abs(z_safe - z_up)
-                if start_with_positioning_dot:
-                    cmds.append(
-                        f"G1 Z{z_down:.{dp}f} F{z_f:.0f} ; Step 6: Brief pen-down positioning dot at starting XY"
-                    )
-                    cmds.append("G4 P40 ; Brief dwell (40ms) for tiny positioning indication")
-                    cmds.append(
-                        f"G0 Z{z_up:.{dp}f} F{z_f:.0f} ; Step 7: Lift pen after positioning indication"
-                    )
-                    z_travel += 2.0 * abs(z_up - z_down)
-                    pen_lifts += 1
-                down_comment = " ; Step 8: Lower pen once more to start handwriting" if start_with_positioning_dot else ""
-                first_stroke = False
-            else:
-                down_comment = ""
+            cur_wid = stroke.word_id if not stroke.is_diagram else None
+            next_stroke = valid_strokes[s_idx + 1] if (s_idx + 1) < len(valid_strokes) else None
+            next_wid = (
+                next_stroke.word_id
+                if (next_stroke is not None and not next_stroke.is_diagram)
+                else None
+            )
+            continue_same_word = (
+                pen_is_down
+                and cur_wid is not None
+                and cur_wid == prev_word_id
+            )
+            keep_down_for_next = (
+                cur_wid is not None
+                and cur_wid == next_wid
+            )
 
-            # Lower pen to paper
-            cmds.append(f"G1 Z{z_down:.{dp}f} F{z_f:.0f}{down_comment}")
-            z_travel += abs(z_up - z_down)
+            start_pt = mapped_pts[0]
+            emitted_write_f = False
+            if continue_same_word:
+                # Word-level continuous pen contact: move directly to next stroke
+                # inside the same word with the pen kept DOWN (no G0, no Z lift).
+                seg_len = last_xy.distance_to(start_pt)
+                if seg_len >= cfg.min_segment_length_mm and math.isfinite(start_pt.x) and math.isfinite(start_pt.y):
+                    cmds.append(f"G1 X{start_pt.x:.{dp}f} Y{start_pt.y:.{dp}f} F{write_f:.0f}")
+                    writing_len += seg_len
+                    emitted_write_f = True
+            else:
+                # Rapid travel while pen is UP (first stroke approaches at z_safe, then lowers to z_up)
+                travel_len += last_xy.distance_to(start_pt)
+                cmds.append(f"G0 X{start_pt.x:.{dp}f} Y{start_pt.y:.{dp}f} F{travel_f:.0f}")
+                if first_stroke:
+                    cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
+                    z_travel += abs(z_safe - z_up)
+                    if start_with_positioning_dot:
+                        cmds.append(
+                            f"G1 Z{z_down:.{dp}f} F{z_f:.0f} ; Step 6: Brief pen-down positioning dot at starting XY"
+                        )
+                        cmds.append("G4 P40 ; Brief dwell (40ms) for tiny positioning indication")
+                        cmds.append(
+                            f"G0 Z{z_up:.{dp}f} F{z_f:.0f} ; Step 7: Lift pen after positioning indication"
+                        )
+                        z_travel += 2.0 * abs(z_up - z_down)
+                        pen_lifts += 1
+                    down_comment = " ; Step 8: Lower pen once more to start handwriting" if start_with_positioning_dot else ""
+                    first_stroke = False
+                else:
+                    down_comment = ""
+
+                # Lower pen to paper once for the entire word
+                cmds.append(f"G1 Z{z_down:.{dp}f} F{z_f:.0f}{down_comment}")
+                z_travel += abs(z_up - z_down)
+                pen_is_down = True
 
             prev = start_pt
-            emitted_write_f = False
             for idx_out, pt in enumerate(mapped_pts[1:], start=1):
                 seg_len = prev.distance_to(pt)
                 is_last = idx_out == len(mapped_pts) - 1
@@ -745,10 +773,14 @@ class GCodeGenerator:
                     writing_len += seg_len
                     prev = pt
 
-            # Lift pen immediately after stroke
-            cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
-            z_travel += abs(z_up - z_down)
-            pen_lifts += 1
             last_xy = prev
+            prev_word_id = cur_wid
+
+            if not keep_down_for_next:
+                # Lift pen only after completing the entire word (or at page/line end)
+                cmds.append(f"G0 Z{z_up:.{dp}f} F{z_f:.0f}")
+                z_travel += abs(z_up - z_down)
+                pen_lifts += 1
+                pen_is_down = False
 
         return cmds, writing_len, travel_len, pen_lifts, z_travel

@@ -32,6 +32,7 @@ class VectorStroke(BaseModel):
     is_pen_down: bool = True
     is_inferred: bool = True
     is_diagram: bool = False
+    word_id: str | None = None
     source: Literal[
         "extracted",
         "synthesized",
