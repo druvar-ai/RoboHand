@@ -7,11 +7,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import android.util.Size
+import java.util.concurrent.Executors
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -249,12 +253,13 @@ fun ScannerScreen(
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { scannerVm.retryOcrCurrentPage() }) { Text("Retry Page") }
+                                OutlinedButton(onClick = { scannerVm.retryOcrCurrentPage(useOriginal = false) }) { Text("Retry") }
+                                OutlinedButton(onClick = { scannerVm.retryOcrCurrentPage(useOriginal = true) }) { Text("Retry (Orig)") }
                                 Button(
                                     modifier = Modifier.weight(1f),
                                     enabled = scannerVm.combinedOcrText().isNotBlank(),
                                     onClick = { showReplaceDialog = true },
-                                ) { Text("Continue to Text Editor") }
+                                ) { Text("To Editor") }
                             }
                         }
                     }
@@ -405,8 +410,13 @@ private fun CameraCaptureView(
     val lifecycleOwner = LocalLifecycleOwner.current
     var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
     var captureInFlight by remember { mutableStateOf(false) }
+    var liveQuad by remember { mutableStateOf<ScanCropQuad?>(null) }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val imageCapture = remember {
         ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+    }
+    DisposableEffect(Unit) {
+        onDispose { analysisExecutor.shutdown() }
     }
 
     if (!hasPermission) {
@@ -427,22 +437,72 @@ private fun CameraCaptureView(
     LaunchedEffect(flashMode) { imageCapture.flashMode = flashMode }
 
     Column(Modifier.fillMaxSize()) {
-        AndroidView(
-            factory = { ctx ->
-                val pv = PreviewView(ctx)
-                val fut = ProcessCameraProvider.getInstance(ctx)
-                fut.addListener({
-                    runCatching {
-                        val provider = fut.get()
-                        val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
-                        provider.unbindAll()
-                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            AndroidView(
+                factory = { ctx ->
+                    val pv = PreviewView(ctx)
+                    val fut = ProcessCameraProvider.getInstance(ctx)
+                    fut.addListener({
+                        runCatching {
+                            val provider = fut.get()
+                            val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+                            val analysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .setTargetResolution(Size(320, 240))
+                                .build()
+                                .also { ia ->
+                                    var frameCounter = 0
+                                    ia.setAnalyzer(analysisExecutor) { proxy ->
+                                        try {
+                                            frameCounter++
+                                            if (frameCounter % 3 == 0) {
+                                                val bmp = proxy.toBitmap()
+                                                try {
+                                                    val (cand, found) = com.handwritestudio.app.domain.scanner.ImageProcessor
+                                                        .detectDocumentBoundsFromBitmap(bmp)
+                                                    if (found) {
+                                                        liveQuad = ScanCropQuad.smoothQuad(liveQuad, cand, alpha = 0.35f)
+                                                    } else {
+                                                        liveQuad = null
+                                                    }
+                                                } finally {
+                                                    bmp.recycle()
+                                                }
+                                            }
+                                        } catch (_: Throwable) {
+                                        } finally {
+                                            proxy.close()
+                                        }
+                                    }
+                                }
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                imageCapture,
+                                analysis,
+                            )
+                        }
+                    }, ContextCompat.getMainExecutor(ctx))
+                    pv
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Live stabilized document boundary overlay (does NOT auto-trigger shutter)
+            liveQuad?.let { q ->
+                Canvas(Modifier.fillMaxSize()) {
+                    val pts = listOf(q.tl, q.tr, q.br, q.bl).map { Offset(it.x * size.width, it.y * size.height) }
+                    val path = Path().apply {
+                        moveTo(pts[0].x, pts[0].y)
+                        for (i in 1..3) lineTo(pts[i].x, pts[i].y)
+                        close()
                     }
-                }, ContextCompat.getMainExecutor(ctx))
-                pv
-            },
-            modifier = Modifier.fillMaxWidth().weight(1f),
-        )
+                    drawPath(path, Color(0xFF4F8CFF), style = Stroke(width = 6f))
+                    for (p in pts) drawCircle(Color(0xFF4F8CFF), radius = 10f, center = p)
+                }
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth().background(Color(0xFF141416)).padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,

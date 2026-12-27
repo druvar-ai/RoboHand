@@ -3,12 +3,21 @@ package com.handwritestudio.app.domain.scanner
 import kotlin.math.abs
 
 enum class ScanFilter(val displayName: String) {
+    OCR_DOCUMENT("OCR / Document"),
     ORIGINAL("Original"),
     ENHANCED_COLOR("Enhanced"),
     GRAYSCALE("Grayscale"),
     BLACK_AND_WHITE("B&W Doc"),
     HIGH_CONTRAST("High Contrast"),
 }
+
+data class ScannerDefaults(
+    val autoDetectCorners: Boolean = true,
+    val autoCrop: Boolean = true,
+    val autoPerspective: Boolean = true,
+    val autoEnhance: Boolean = true,
+    val defaultFilter: ScanFilter = ScanFilter.OCR_DOCUMENT,
+)
 
 enum class ScannedPdfPageSize(val displayName: String, val widthMm: Double, val heightMm: Double) {
     A4("A4", 210.0, 297.0),
@@ -64,7 +73,6 @@ data class ScanCropQuad(
             if (sign == 0) sign = cur
             else if (sign != cur) return false
         }
-        // Minimum area guard (at least 1% of image area)
         val area = 0.5f * abs(
             (tl.x * tr.y - tr.x * tl.y) +
                 (tr.x * br.y - br.x * tr.y) +
@@ -78,6 +86,27 @@ data class ScanCropQuad(
 
     companion object {
         val FULL = ScanCropQuad()
+
+        /**
+         * Exponential moving average stabilizer for live camera corner overlays.
+         * Rejects invalid/non-convex candidate quads so flickering never breaks the overlay.
+         */
+        fun smoothQuad(previous: ScanCropQuad?, candidate: ScanCropQuad, alpha: Float = 0.35f): ScanCropQuad? {
+            if (!candidate.isValidConvex()) return previous
+            if (previous == null || !previous.isValidConvex()) return candidate.clamped()
+            val a = alpha.coerceIn(0.05f, 1.0f)
+            fun lerp(p: NormalizedPoint, c: NormalizedPoint) = NormalizedPoint(
+                x = p.x + (c.x - p.x) * a,
+                y = p.y + (c.y - p.y) * a,
+            )
+            val blended = ScanCropQuad(
+                tl = lerp(previous.tl, candidate.tl),
+                tr = lerp(previous.tr, candidate.tr),
+                br = lerp(previous.br, candidate.br),
+                bl = lerp(previous.bl, candidate.bl),
+            ).clamped()
+            return if (blended.isValidConvex()) blended else previous
+        }
 
         fun fromCompact(s: String): ScanCropQuad {
             return runCatching {
@@ -93,7 +122,7 @@ data class ScanCropQuad(
 }
 
 data class ScanEnhancementParams(
-    val filter: ScanFilter = ScanFilter.ENHANCED_COLOR,
+    val filter: ScanFilter = ScanFilter.OCR_DOCUMENT,
     val brightness: Float = 0f, // -100..+100
     val contrast: Float = 1.0f, // 0.5..2.0
     val threshold: Int = 155,   // 60..220 for B&W
@@ -112,21 +141,18 @@ data class ScanPageData(
     val ocrText: String = "",
     val ocrStatus: String = "pending", // pending, done, failed
     val ocrError: String? = null,
+    val autoDetectSucceeded: Boolean = true,
 )
 
 data class OcrPageResult(
     val pageIndex: Int,
     val text: String,
     val blockCount: Int,
-    val averageConfidence: Float? = null, // genuine only; null if engine doesn't expose it
+    val averageConfidence: Float? = null,
     val error: String? = null,
 )
 
 object OcrMetrics {
-    /**
-     * Computes Levenshtein edit distance for accurate Character Error Rate (CER) and
-     * Word Error Rate (WER) evaluation against known reference transcripts.
-     */
     fun levenshtein(a: String, b: String): Int {
         if (a == b) return 0
         if (a.isEmpty()) return b.length

@@ -76,58 +76,73 @@ object ImageProcessor {
     }
 
     /**
+     * Local automatic document edge detection directly on an in-memory bitmap (used by both
+     * CameraX live ImageAnalysis and post-capture processing).
+     * Always returns a valid convex quadrilateral; returns FULL if no clear boundary exists.
+     */
+    fun detectDocumentBoundsFromBitmap(bmp: Bitmap): Pair<ScanCropQuad, Boolean> {
+        return runCatching {
+            val w = bmp.width
+            val h = bmp.height
+            if (w < 32 || h < 32) return ScanCropQuad.FULL to false
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            val lum = IntArray(w * h) { i ->
+                val p = pixels[i]
+                (Color.red(p) * 30 + Color.green(p) * 59 + Color.blue(p) * 11) / 100
+            }
+            val avgLum = lum.average()
+            val threshold = (avgLum * 0.92).coerceIn(80.0, 210.0)
+
+            val rowHits = IntArray(h)
+            val colHits = IntArray(w)
+            for (y in 0 until h) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    if (lum[rowOff + x] >= threshold) {
+                        rowHits[y]++
+                        colHits[x]++
+                    }
+                }
+            }
+            val minRowCount = (w * 0.35).toInt()
+            val minColCount = (h * 0.35).toInt()
+            val top = rowHits.indexOfFirst { it >= minRowCount }.takeIf { it >= 0 } ?: return ScanCropQuad.FULL to false
+            val bottom = rowHits.indexOfLast { it >= minRowCount }.takeIf { it >= 0 } ?: return ScanCropQuad.FULL to false
+            val left = colHits.indexOfFirst { it >= minColCount }.takeIf { it >= 0 } ?: return ScanCropQuad.FULL to false
+            val right = colHits.indexOfLast { it >= minColCount }.takeIf { it >= 0 } ?: return ScanCropQuad.FULL to false
+
+            val padX = (w * 0.01f)
+            val padY = (h * 0.01f)
+            val quad = ScanCropQuad(
+                tl = NormalizedPoint(((left - padX) / w).coerceIn(0f, 1f), ((top - padY) / h).coerceIn(0f, 1f)),
+                tr = NormalizedPoint(((right + padX) / w).coerceIn(0f, 1f), ((top - padY) / h).coerceIn(0f, 1f)),
+                br = NormalizedPoint(((right + padX) / w).coerceIn(0f, 1f), ((bottom + padY) / h).coerceIn(0f, 1f)),
+                bl = NormalizedPoint(((left - padX) / w).coerceIn(0f, 1f), ((bottom + padY) / h).coerceIn(0f, 1f)),
+            ).clamped()
+            if (quad.isValidConvex() && !quad.isFullImage()) quad to true else ScanCropQuad.FULL to false
+        }.getOrDefault(ScanCropQuad.FULL to false)
+    }
+
+    /**
      * Local automatic document edge detection using downsampled luminance contrast bands.
      * Always returns a valid convex quadrilateral; falls back cleanly to FULL image if no
      * clear document boundary is detected.
      */
     fun detectDocumentBounds(file: File): ScanCropQuad {
+        return detectDocumentBoundsWithStatus(file).first
+    }
+
+    fun detectDocumentBoundsWithStatus(file: File): Pair<ScanCropQuad, Boolean> {
         return runCatching {
             val bmp = decodeSampledWithExif(file, maxDim = 256)
             try {
-                val w = bmp.width
-                val h = bmp.height
-                if (w < 32 || h < 32) return ScanCropQuad.FULL
-                val pixels = IntArray(w * h)
-                bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-
-                val lum = IntArray(w * h) { i ->
-                    val p = pixels[i]
-                    (Color.red(p) * 30 + Color.green(p) * 59 + Color.blue(p) * 11) / 100
-                }
-                val avgLum = lum.average()
-                val threshold = (avgLum * 0.92).coerceIn(80.0, 210.0)
-
-                val rowHits = IntArray(h)
-                val colHits = IntArray(w)
-                for (y in 0 until h) {
-                    val rowOff = y * w
-                    for (x in 0 until w) {
-                        if (lum[rowOff + x] >= threshold) {
-                            rowHits[y]++
-                            colHits[x]++
-                        }
-                    }
-                }
-                val minRowCount = (w * 0.35).toInt()
-                val minColCount = (h * 0.35).toInt()
-                val top = rowHits.indexOfFirst { it >= minRowCount }.takeIf { it >= 0 } ?: 0
-                val bottom = rowHits.indexOfLast { it >= minRowCount }.takeIf { it >= 0 } ?: (h - 1)
-                val left = colHits.indexOfFirst { it >= minColCount }.takeIf { it >= 0 } ?: 0
-                val right = colHits.indexOfLast { it >= minColCount }.takeIf { it >= 0 } ?: (w - 1)
-
-                val padX = (w * 0.01f)
-                val padY = (h * 0.01f)
-                val quad = ScanCropQuad(
-                    tl = NormalizedPoint(((left - padX) / w).coerceIn(0f, 1f), ((top - padY) / h).coerceIn(0f, 1f)),
-                    tr = NormalizedPoint(((right + padX) / w).coerceIn(0f, 1f), ((top - padY) / h).coerceIn(0f, 1f)),
-                    br = NormalizedPoint(((right + padX) / w).coerceIn(0f, 1f), ((bottom + padY) / h).coerceIn(0f, 1f)),
-                    bl = NormalizedPoint(((left - padX) / w).coerceIn(0f, 1f), ((bottom + padY) / h).coerceIn(0f, 1f)),
-                ).clamped()
-                if (quad.isValidConvex()) quad else ScanCropQuad.FULL
+                detectDocumentBoundsFromBitmap(bmp)
             } finally {
                 bmp.recycle()
             }
-        }.getOrDefault(ScanCropQuad.FULL)
+        }.getOrDefault(ScanCropQuad.FULL to false)
     }
 
     /**
@@ -174,6 +189,60 @@ object ImageProcessor {
         val c = params.contrast.coerceIn(0.5f, 2.0f)
 
         when (params.filter) {
+            ScanFilter.OCR_DOCUMENT -> {
+                // Local illumination normalization + gentle shadow reduction + background whitening.
+                // Uses an integral image (summed-area table) so it runs in O(W*H) time regardless of window radius
+                // and preserves thin strokes, punctuation, math symbols, and table lines.
+                val w = src.width
+                val h = src.height
+                val pixels = IntArray(w * h)
+                src.getPixels(pixels, 0, w, 0, 0, w, h)
+                val lum = IntArray(w * h)
+                val integral = LongArray((w + 1) * (h + 1))
+                val iw = w + 1
+                for (y in 0 until h) {
+                    var rowSum = 0L
+                    val rowOff = y * w
+                    val iRow = (y + 1) * iw
+                    val iPrev = y * iw
+                    for (x in 0 until w) {
+                        val p = pixels[rowOff + x]
+                        val l = (Color.red(p) * 30 + Color.green(p) * 59 + Color.blue(p) * 11) / 100
+                        lum[rowOff + x] = l
+                        rowSum += l
+                        integral[iRow + x + 1] = integral[iPrev + x + 1] + rowSum
+                    }
+                }
+                val r = (min(w, h) / 22).coerceIn(10, 44)
+                val outPixels = IntArray(w * h)
+                val bias = b.toInt()
+                for (y in 0 until h) {
+                    val y0 = max(0, y - r)
+                    val y1 = min(h - 1, y + r)
+                    val rowOff = y * w
+                    for (x in 0 until w) {
+                        val x0 = max(0, x - r)
+                        val x1 = min(w - 1, x + r)
+                        val area = ((y1 - y0 + 1) * (x1 - x0 + 1)).toLong()
+                        val sum = integral[(y1 + 1) * iw + (x1 + 1)] -
+                            integral[y0 * iw + (x1 + 1)] -
+                            integral[(y1 + 1) * iw + x0] +
+                            integral[y0 * iw + x0]
+                        val localMean = (sum / area).toFloat().coerceAtLeast(35f)
+                        val px = lum[rowOff + x] + bias
+                        // Normalize by local background illumination so shadows whiten smoothly
+                        val norm = (px.toFloat() / localMean) * 245f
+                        // Soft S-curve around dark text to keep gray anti-aliasing crisp for OCR
+                        val stretched = when {
+                            norm >= 220f -> 255
+                            norm <= 135f -> (norm * 0.45f).toInt().coerceIn(0, 80)
+                            else -> (((norm - 135f) / 85f) * 255f).toInt().coerceIn(0, 255)
+                        }
+                        outPixels[rowOff + x] = Color.rgb(stretched, stretched, stretched)
+                    }
+                }
+                out.setPixels(outPixels, 0, w, 0, 0, w, h)
+            }
             ScanFilter.ORIGINAL -> {
                 canvas.drawBitmap(src, 0f, 0f, null)
             }

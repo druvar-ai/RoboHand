@@ -10,6 +10,7 @@ import com.handwritestudio.app.domain.scanner.ScanCropQuad
 import com.handwritestudio.app.domain.scanner.ScanEnhancementParams
 import com.handwritestudio.app.domain.scanner.ScanFilter
 import com.handwritestudio.app.domain.scanner.ScanPageData
+import com.handwritestudio.app.domain.scanner.ScannerDefaults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -39,7 +40,12 @@ class DocumentScannerRepository(
         db.scanSessionDao().getPages(sessionId).map { it.toDomain() }
     }
 
-    suspend fun addPageFromFile(sessionId: String, sourceFile: File, orderIndex: Int): ScanPageData =
+    suspend fun addPageFromFile(
+        sessionId: String,
+        sourceFile: File,
+        orderIndex: Int,
+        defaults: ScannerDefaults = ScannerDefaults(),
+    ): ScanPageData =
         withContext(Dispatchers.IO) {
             val dir = File(scansRoot, sessionId).apply { mkdirs() }
             val stamp = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
@@ -48,9 +54,15 @@ class DocumentScannerRepository(
             val thumb = File(dir, "thumb_$stamp.jpg")
             sourceFile.copyTo(orig, overwrite = true)
 
-            val quad = ImageProcessor.detectDocumentBounds(orig)
-            val enh = ScanEnhancementParams(filter = ScanFilter.ENHANCED_COLOR)
-            ImageProcessor.processAndSave(orig, proc, thumb, 0, quad, enh)
+            val (detectedQuad, detectOk) = if (defaults.autoDetectCorners) {
+                ImageProcessor.detectDocumentBoundsWithStatus(orig)
+            } else {
+                ScanCropQuad.FULL to false
+            }
+            val effectiveQuad = if (defaults.autoCrop && defaults.autoPerspective && detectOk) detectedQuad else ScanCropQuad.FULL
+            val filter = if (defaults.autoEnhance) defaults.defaultFilter else ScanFilter.ORIGINAL
+            val enh = ScanEnhancementParams(filter = filter)
+            ImageProcessor.processAndSave(orig, proc, thumb, 0, effectiveQuad, enh)
 
             val entity = ScanPageEntity(
                 sessionId = sessionId,
@@ -59,24 +71,30 @@ class DocumentScannerRepository(
                 processedPath = proc.absolutePath,
                 thumbnailPath = thumb.absolutePath,
                 rotationDeg = 0,
-                cropQuadCompact = quad.toJsonCompact(),
+                cropQuadCompact = effectiveQuad.toJsonCompact(),
                 filterName = enh.filter.name,
                 brightness = enh.brightness,
                 contrast = enh.contrast,
                 threshold = enh.threshold,
             )
             val newId = db.scanSessionDao().insertPage(entity)
-            entity.copy(id = newId).toDomain()
+            entity.copy(id = newId).toDomain().copy(autoDetectSucceeded = detectOk)
         }
 
-    suspend fun addPageFromUri(context: Context, sessionId: String, uri: Uri, orderIndex: Int): ScanPageData =
+    suspend fun addPageFromUri(
+        context: Context,
+        sessionId: String,
+        uri: Uri,
+        orderIndex: Int,
+        defaults: ScannerDefaults = ScannerDefaults(),
+    ): ScanPageData =
         withContext(Dispatchers.IO) {
             val tmp = File(scansRoot, "tmp_${System.currentTimeMillis()}.img")
             try {
                 context.contentResolver.openInputStream(uri)?.use { inp ->
                     FileOutputStream(tmp).use { out -> inp.copyTo(out) }
                 } ?: error("Could not read selected image URI.")
-                addPageFromFile(sessionId, tmp, orderIndex)
+                addPageFromFile(sessionId, tmp, orderIndex, defaults)
             } finally {
                 tmp.delete()
             }

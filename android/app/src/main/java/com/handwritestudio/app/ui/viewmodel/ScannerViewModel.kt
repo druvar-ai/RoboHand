@@ -78,15 +78,21 @@ class ScannerViewModel(
     fun addCapturedPhoto(file: File) {
         viewModelScope.launch {
             _isBusy.value = true
+            _progressText.value = "Auto-cropping & applying OCR / Document filter..."
             runCatching {
                 val sid = ensureSession()
                 val added = scannerRepo.addPageFromFile(sid, file, _pages.value.size)
                 _pages.value = _pages.value + added
                 _selectedPageIdx.value = _pages.value.lastIndex
-                _statusMessage.value = "Captured page ${_pages.value.size}."
+                _statusMessage.value = if (added.autoDetectSucceeded) {
+                    "Page ${_pages.value.size} auto-cropped & enhanced (OCR / Document)."
+                } else {
+                    "Page ${_pages.value.size} enhanced (OCR / Document). Clear edges not found — full photo kept; adjust crop manually if needed."
+                }
             }.onFailure { err ->
                 _statusMessage.value = "Capture processing failed: ${err.message}"
             }
+            _progressText.value = ""
             _isBusy.value = false
         }
     }
@@ -243,13 +249,14 @@ class ScannerViewModel(
         }
     }
 
-    fun retryOcrCurrentPage() {
+    fun retryOcrCurrentPage(useOriginal: Boolean = false) {
         val idx = _selectedPageIdx.value
         val pg = _pages.value.getOrNull(idx) ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            _progressText.value = "Retrying OCR on page ${idx + 1}..."
-            val file = File(pg.processedPath).takeIf { it.exists() } ?: File(pg.originalPath)
+            _progressText.value = if (useOriginal) "Retrying OCR (original) on page ${idx + 1}..." else "Retrying OCR on page ${idx + 1}..."
+            val file = if (useOriginal) File(pg.originalPath)
+            else File(pg.processedPath).takeIf { it.exists() } ?: File(pg.originalPath)
             val res = OfflineOcrEngine.recognizePageFile(file, idx)
             val nextPg = if (res.error == null) {
                 pg.copy(ocrText = res.text, ocrStatus = "done", ocrError = null)
