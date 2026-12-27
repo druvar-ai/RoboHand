@@ -31,17 +31,21 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.handwritestudio.app.ui.screens.DocumentImportScreen
+import com.handwritestudio.app.ui.screens.HandwritingPreviewScreen
+import com.handwritestudio.app.ui.screens.PageConfigScreen
+import com.handwritestudio.app.ui.screens.TextEditorScreen
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
 
 enum class AppRoute(val route: String, val title: String, val phaseLabel: String) {
-    HOME("home", "Home", "Phase 1 Foundation"),
+    HOME("home", "Home", "Phase 2 Active"),
     PROJECTS("projects", "Projects", "Active (Room SQLite)"),
-    DOCUMENT_IMPORT("document_import", "Document Import", "Phase 2 Planned"),
-    TEXT_EDITOR("text_editor", "Text Editor", "Phase 2 Planned"),
+    DOCUMENT_IMPORT("document_import", "Document Import", "Active (SAF .txt Import)"),
+    TEXT_EDITOR("text_editor", "Text Editor", "Active (Find & Undo/Redo)"),
+    PAGE_CONFIG("page_config", "Page Configuration", "Active (Presets & Ruling)"),
+    HANDWRITING_SETTINGS("handwriting_settings", "Handwriting Settings", "Active (Scale & Fast Mode)"),
+    HANDWRITING_PREVIEW("handwriting_preview", "Handwriting Preview", "Active (Vector Canvas)"),
     HANDWRITING_PROFILES("handwriting_profiles", "Handwriting Profiles", "Phase 3 Planned"),
-    HANDWRITING_SETTINGS("handwriting_settings", "Handwriting Settings", "Phase 3 Planned"),
-    PAGE_CONFIG("page_config", "Page Configuration", "Phase 2 Planned"),
-    HANDWRITING_PREVIEW("handwriting_preview", "Handwriting Preview", "Phase 3 Planned"),
     PRINTER_CONFIG("printer_config", "Printer Configuration", "Phase 4 Planned"),
     EXPORT("export", "Export (PDF & G-Code)", "Phase 4 Planned"),
     SETTINGS("settings", "Application Settings", "Phase 1 Foundation"),
@@ -54,6 +58,7 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
     val projects by viewModel.projects.collectAsState()
     val machines by viewModel.machineProfiles.collectAsState()
     val status by viewModel.statusMessage.collectAsState()
+    val activeProject by viewModel.activeProject.collectAsState()
 
     NavHost(navController = navController, startDestination = AppRoute.HOME.route) {
         composable(AppRoute.HOME.route) {
@@ -72,9 +77,16 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Offline projects: ${projects.size}  |  Machine profiles: ${machines.size}",
+                            text = "Projects: ${projects.size}  |  Machines: ${machines.size}  |  Engine: ${if (viewModel.engineReadyOffline) "Ready" else "Missing"}",
                             style = MaterialTheme.typography.titleSmall,
                         )
+                        if (activeProject != null) {
+                            Text(
+                                text = "Active project: ${activeProject?.name}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                     items(AppRoute.entries.filter { it != AppRoute.HOME }) { dest ->
                         Card(
@@ -130,7 +142,13 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
                     Spacer(Modifier.height(12.dp))
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(projects, key = { it.id }) { proj ->
-                            Card(Modifier.fillMaxWidth()) {
+                            Card(
+                                onClick = {
+                                    viewModel.selectProject(proj)
+                                    navController.navigate(AppRoute.TEXT_EDITOR.route)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 Row(
                                     Modifier.fillMaxWidth().padding(14.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -155,7 +173,51 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
             }
         }
 
-        AppRoute.entries.filter { it != AppRoute.HOME && it != AppRoute.PROJECTS }.forEach { dest ->
+        composable(AppRoute.DOCUMENT_IMPORT.route) {
+            DocumentImportScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onImportedOpenEditor = { navController.navigate(AppRoute.TEXT_EDITOR.route) },
+            )
+        }
+
+        composable(AppRoute.TEXT_EDITOR.route) {
+            TextEditorScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onOpenPreview = { navController.navigate(AppRoute.HANDWRITING_PREVIEW.route) },
+            )
+        }
+
+        composable(AppRoute.PAGE_CONFIG.route) {
+            PageConfigScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onOpenPreview = { navController.navigate(AppRoute.HANDWRITING_PREVIEW.route) },
+            )
+        }
+
+        composable(AppRoute.HANDWRITING_SETTINGS.route) {
+            PageConfigScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+                onOpenPreview = { navController.navigate(AppRoute.HANDWRITING_PREVIEW.route) },
+            )
+        }
+
+        composable(AppRoute.HANDWRITING_PREVIEW.route) {
+            HandwritingPreviewScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        listOf(
+            AppRoute.HANDWRITING_PROFILES,
+            AppRoute.PRINTER_CONFIG,
+            AppRoute.EXPORT,
+            AppRoute.SETTINGS,
+        ).forEach { dest ->
             composable(dest.route) {
                 Scaffold(
                     topBar = {
@@ -171,7 +233,11 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
                         Text(dest.title, style = MaterialTheme.typography.headlineSmall)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Status: ${dest.phaseLabel}. This Phase 1 foundation screen is wired into offline-first navigation and will be implemented in the corresponding phase.",
+                            if (dest == AppRoute.SETTINGS) {
+                                "Offline-first storage active. No INTERNET permission declared; allowBackup=false. Engine: ${viewModel.engineId}."
+                            } else {
+                                "Status: ${dest.phaseLabel}. This screen is wired into offline-first navigation and will be implemented in the corresponding phase."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

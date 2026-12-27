@@ -9,13 +9,13 @@
 | Coordinate Transforms (`pen = nozzle + offset`) | `core/geometry/transforms.py` | **Ported & unit-tested in Kotlin** | Phase 1 (complete) |
 | Secondary Stroke Elimination (`f,i,j,t,T`) | `core/handwriting/synthesizer.py` | **Ported & unit-tested in Kotlin** | Phase 1 (complete) |
 | Offline-First / No Cloud Backup | Local-only | **Enforced in Manifest & XML rules** | Phase 1 (complete) |
-| Document Import (TXT/PDF/DOCX) | Implemented | Navigation scaffold | Phase 2 |
+| Document Import (TXT/PDF/DOCX) | Implemented | **SAF `.txt` import implemented** (PDF OCR planned) | Phase 2 (partial) |
 | Handwritten PDF OCR (TrOCR) | PyTorch CPU | Blocked on mobile model quantization (see `ENGINE_COMPATIBILITY.md`) | Phase 4+ |
-| Text Editor + Find/Search | Implemented | Navigation scaffold | Phase 2 |
-| Page Config (A5/Record/Assignment/Margins) | Implemented | Navigation scaffold | Phase 2 |
+| Text Editor + Find/Search | Implemented | **Implemented in Compose** (Undo/Redo, literal search, wrap-around) | Phase 2 (complete) |
+| Page Config (A5/Record/Assignment/Margins) | Implemented | **Implemented in Compose** (A5/Record 7.5 mm/Assignment/A4, ruling, scale, fast mode) | Phase 2 (complete) |
 | Handwriting Profile Manager | Implemented | Room schema ready; UI scaffold | Phase 3 |
-| Handwriting Synthesis & Continuity | Python + NumPy/PyTorch | `HandwritingEngine` contract defined | Phase 2–3 |
-| Interactive Preview & Multi-Select Edit | PySide6 canvas | Navigation scaffold | Phase 3 |
+| Handwriting Synthesis & Continuity | Python + NumPy/PyTorch | **Implemented (`NativeHandwritingEngine`, 94 parametric glyphs, `wordId`, secondary omit)** | Phase 2 (complete) |
+| Interactive Preview & Multi-Select Edit | PySide6 canvas | **Vector `Canvas` preview with zoom/pan/ruled lines/multi-page** (multi-select edit Phase 3) | Phase 2–3 |
 | Empty-Space Cleanup (Page/Doc) | Implemented | Planned Kotlin port | Phase 3 |
 | Combined Single-File G-Code Export | Implemented | Transform parity done; emitter planned | Phase 4 |
 | Vector PDF Export | Implemented | Architecture documented (SAF + `PdfDocument`) | Phase 4 |

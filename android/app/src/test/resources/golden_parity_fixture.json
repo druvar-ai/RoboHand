@@ -1,0 +1,22 @@
+{
+  "text": "Hello, my name is significance lowercase.",
+  "words": [
+    "Hello,",
+    "my",
+    "name",
+    "is",
+    "significance",
+    "lowercase."
+  ],
+  "expected_secondary_omit_chars": [
+    "f",
+    "i",
+    "j",
+    "t",
+    "T"
+  ],
+  "glyph_count": 94,
+  "page_preset": "A5",
+  "page_width_mm": 148.0,
+  "page_height_mm": 210.0
+}

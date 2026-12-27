@@ -17,7 +17,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             HandWriteDarkTheme {
                 val vm: MainViewModel = viewModel(
-                    factory = MainViewModel.factory(app.repository)
+                    factory = MainViewModel.factory(app.repository, app.handwritingEngine, app.fileStore)
                 )
                 HandWriteNavHost(viewModel = vm)
             }
