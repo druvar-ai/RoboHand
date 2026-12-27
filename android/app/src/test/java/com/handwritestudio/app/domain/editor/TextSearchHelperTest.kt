@@ -39,4 +39,15 @@ class TextSearchHelperTest {
         assertEquals(-1, TextSearchHelper.nextIndex(0, 0))
         assertEquals(-1, TextSearchHelper.prevIndex(0, 0))
     }
+
+    @Test
+    fun caseSensitiveSearchAndReplaceAll() {
+        val text = "Hello hello HELLO"
+        assertEquals(1, TextSearchHelper.findAllMatches(text, "hello", caseSensitive = true).size)
+        val (replaced, count) = TextSearchHelper.replaceAll(text, "hello", "hi", caseSensitive = false)
+        assertEquals(3, count)
+        assertEquals("hi hi hi", replaced)
+        val single = TextSearchHelper.replaceMatch(text, SearchMatch(6, 11), "world")
+        assertEquals("Hello world HELLO", single)
+    }
 }

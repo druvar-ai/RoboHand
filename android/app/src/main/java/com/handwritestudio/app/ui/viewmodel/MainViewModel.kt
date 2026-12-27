@@ -20,6 +20,7 @@ import com.handwritestudio.app.domain.model.PageConfig
 import com.handwritestudio.app.domain.model.PaperPreset
 import com.handwritestudio.app.domain.profile.PersonalHandwritingProfile
 import com.handwritestudio.app.domain.profile.PersonalStyleFeatures
+import com.handwritestudio.app.domain.storage.GeometryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -129,16 +130,37 @@ class MainViewModel(
     fun selectProject(project: ProjectEntity) {
         _activeProject.value = project
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                val file = File(project.projectDir, "document.txt")
-                if (file.exists()) file.readText(Charsets.UTF_8) else ""
+            val (loadedText, loadedPages) = withContext(Dispatchers.IO) {
+                val txtFile = File(project.projectDir, "document.txt")
+                val geomFile = File(project.projectDir, "geometry.hwsg")
+                val txt = if (txtFile.exists()) txtFile.readText(Charsets.UTF_8) else ""
+                val pgs = GeometryStore.loadPagesOrNull(geomFile)
+                txt to pgs
             }
-            if (loaded.isNotEmpty()) {
-                _editorText.value = loaded
+            if (loadedText.isNotEmpty()) {
+                _editorText.value = loadedText
                 _textRevision.value += 1
-                recomputeSearch(_searchQuery.value, loaded)
+                recomputeSearch(_searchQuery.value, loadedText)
             }
-            _statusMessage.value = "Opened project '${project.name}'."
+            if (loadedPages != null && loadedPages.isNotEmpty()) {
+                _generatedPages.value = loadedPages
+                _selectedPageIndex.value = 0
+                _hasManualEdits.value = true
+                _statusMessage.value = "Restored '${project.name}' with ${loadedPages.size} saved page(s)."
+            } else {
+                _statusMessage.value = "Opened project '${project.name}'."
+            }
+        }
+    }
+
+    private fun persistActiveGeometryAsync() {
+        val proj = _activeProject.value ?: return
+        val pagesSnapshot = _generatedPages.value
+        if (pagesSnapshot.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                GeometryStore.savePagesAtomic(File(proj.projectDir, "geometry.hwsg"), pagesSnapshot)
+            }
         }
     }
 
@@ -417,6 +439,7 @@ class MainViewModel(
         _generatedPages.value = pages.toMutableList().apply { set(idx, updatedPage) }
         clearSelection()
         _hasManualEdits.value = true
+        persistActiveGeometryAsync()
         _statusMessage.value = "Deleted selected handwriting elements."
     }
 
@@ -432,6 +455,7 @@ class MainViewModel(
         )
         _selectedPageIndex.value = to
         _hasManualEdits.value = true
+        persistActiveGeometryAsync()
         _statusMessage.value = "Moved selected content to page ${to + 1}."
     }
 
@@ -446,6 +470,7 @@ class MainViewModel(
         )
         _generatedPages.value = pages.toMutableList().apply { set(idx, compacted) }
         _hasManualEdits.value = true
+        persistActiveGeometryAsync()
         _statusMessage.value = "Compacted vertical empty space on page ${idx + 1}."
     }
 
@@ -553,6 +578,7 @@ class MainViewModel(
                 }
                 val totalStrokes = pages.sumOf { it.strokes.size }
                 val profLabel = _activeProfileEntity.value?.name ?: "Default Parametric"
+                persistActiveGeometryAsync()
                 _statusMessage.value = "Generated ${pages.size} page(s), $totalStrokes stroke(s) [$profLabel]."
             }
             .onFailure { err ->

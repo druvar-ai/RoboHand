@@ -198,12 +198,17 @@ fun HandwritingProfilesScreen(
                                 modifier = Modifier.weight(0.35f),
                             )
                             OutlinedButton(
+                                enabled = capturedStrokes.isNotEmpty(),
+                                onClick = { capturedStrokes.removeAt(capturedStrokes.lastIndex) },
+                                modifier = Modifier.padding(top = 8.dp),
+                            ) { Text("Undo") }
+                            OutlinedButton(
                                 onClick = {
                                     capturedStrokes.clear()
                                     currentStroke = emptyList()
                                 },
                                 modifier = Modifier.padding(top = 8.dp),
-                            ) { Text("Clear Pad") }
+                            ) { Text("Clear") }
                             Button(
                                 enabled = activeProfile != null && sampleChar.length == 1 && capturedStrokes.isNotEmpty(),
                                 onClick = {

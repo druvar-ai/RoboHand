@@ -200,6 +200,24 @@ class NativeHandwritingEngineTest {
     }
 
     @Test
+    fun allFifteenRequiredWords_produceSingleContinuousStrokeEach() = runTest {
+        val engine = NativeHandwritingEngine(loadGlyphMapFromAssets())
+        val requiredWords = listOf(
+            "significance", "tall", "writing", "Hello", "different",
+            "handwriting", "minimum", "efficiency", "intelligent", "jigsaw",
+            "artificial", "international", "scientific", "information", "technology",
+        )
+        for (word in requiredWords) {
+            val pages = engine.synthesize(
+                SynthesisRequest(text = word, continuousWordPaths = true, omitSecondaryStrokes = true)
+            ).getOrThrow()
+            val allStrokes = pages.flatMap { it.strokes }
+            assertEquals("Expected 1 continuous stroke for '$word'", 1, allStrokes.size)
+            assertEquals("Expected 1 wordId for '$word'", 1, allStrokes.mapNotNull { it.wordId }.distinct().size)
+        }
+    }
+
+    @Test
     fun formFeed_createsMultiplePages() = runTest {
         val engine = NativeHandwritingEngine(loadGlyphMapFromAssets())
         val pages = engine.synthesize(SynthesisRequest(text = "Page one\u000CPage two")).getOrThrow()
