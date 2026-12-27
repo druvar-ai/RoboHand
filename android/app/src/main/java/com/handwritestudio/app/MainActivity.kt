@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.handwritestudio.app.ui.navigation.HandWriteNavHost
 import com.handwritestudio.app.ui.theme.HandWriteDarkTheme
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
+import com.handwritestudio.app.ui.viewmodel.ScannerViewModel
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -19,7 +20,10 @@ class MainActivity : ComponentActivity() {
                 val vm: MainViewModel = viewModel(
                     factory = MainViewModel.factory(app.repository, app.handwritingEngine, app.fileStore)
                 )
-                HandWriteNavHost(viewModel = vm)
+                val scannerVm: ScannerViewModel = viewModel(
+                    factory = ScannerViewModel.factory(app.scannerRepository)
+                )
+                HandWriteNavHost(viewModel = vm, scannerViewModel = scannerVm)
             }
         }
     }

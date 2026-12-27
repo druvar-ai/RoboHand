@@ -2,6 +2,7 @@ package com.handwritestudio.app
 
 import android.app.Application
 import com.handwritestudio.app.data.db.HandWriteDatabase
+import com.handwritestudio.app.data.repository.DocumentScannerRepository
 import com.handwritestudio.app.data.repository.HandWriteRepository
 import com.handwritestudio.app.data.storage.LocalFileStore
 import com.handwritestudio.app.domain.engine.HandwritingEngine
@@ -17,6 +18,7 @@ class HandWriteApp : Application() {
     val database: HandWriteDatabase by lazy { HandWriteDatabase.create(this) }
     val fileStore: LocalFileStore by lazy { LocalFileStore(filesDir) }
     val repository: HandWriteRepository by lazy { HandWriteRepository(database, fileStore) }
+    val scannerRepository: DocumentScannerRepository by lazy { DocumentScannerRepository(database, filesDir) }
 
     val handwritingEngine: HandwritingEngine by lazy {
         val json = assets.open("parametric_glyphs.json").bufferedReader(Charsets.UTF_8).use { it.readText() }

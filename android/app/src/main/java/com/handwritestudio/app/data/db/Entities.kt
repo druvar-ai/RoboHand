@@ -156,3 +156,42 @@ data class AppSettingEntity(
     @ColumnInfo(name = "value_json") val valueJson: String,
     @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "scan_sessions")
+data class ScanSessionEntity(
+    @PrimaryKey val sessionId: String,
+    val name: String,
+    val status: String = "active",
+    @ColumnInfo(name = "created_at_ms") val createdAtMs: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "scan_pages",
+    indices = [Index(value = ["session_id"])],
+    foreignKeys = [
+        ForeignKey(
+            entity = ScanSessionEntity::class,
+            parentColumns = ["sessionId"],
+            childColumns = ["session_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class ScanPageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(name = "session_id") val sessionId: String,
+    @ColumnInfo(name = "order_index") val orderIndex: Int,
+    @ColumnInfo(name = "original_path") val originalPath: String,
+    @ColumnInfo(name = "processed_path") val processedPath: String,
+    @ColumnInfo(name = "thumbnail_path") val thumbnailPath: String,
+    @ColumnInfo(name = "rotation_deg") val rotationDeg: Int = 0,
+    @ColumnInfo(name = "crop_quad_compact") val cropQuadCompact: String = "0,0;1,0;1,1;0,1",
+    @ColumnInfo(name = "filter_name") val filterName: String = "ENHANCED_COLOR",
+    val brightness: Float = 0f,
+    val contrast: Float = 1.0f,
+    val threshold: Int = 155,
+    @ColumnInfo(name = "ocr_text") val ocrText: String = "",
+    @ColumnInfo(name = "ocr_status") val ocrStatus: String = "pending",
+    @ColumnInfo(name = "ocr_error") val ocrError: String? = null,
+)

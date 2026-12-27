@@ -36,13 +36,16 @@ import com.handwritestudio.app.ui.screens.ExportScreen
 import com.handwritestudio.app.ui.screens.HandwritingPreviewScreen
 import com.handwritestudio.app.ui.screens.HandwritingProfilesScreen
 import com.handwritestudio.app.ui.screens.PageConfigScreen
+import com.handwritestudio.app.ui.screens.ScannerScreen
 import com.handwritestudio.app.ui.screens.TextEditorScreen
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
+import com.handwritestudio.app.ui.viewmodel.ScannerViewModel
 
 enum class AppRoute(val route: String, val title: String, val phaseLabel: String) {
-    HOME("home", "Home", "Phase 3 Active"),
+    HOME("home", "Home", "v1.1.0 Active"),
     PROJECTS("projects", "Projects", "Active (Room SQLite)"),
-    DOCUMENT_IMPORT("document_import", "Document Import", "Active (TXT / DOCX / Text PDF)"),
+    SCANNER("scanner", "Scan & Create PDF", "Active (CameraX, Crop, Enhance, Offline OCR)"),
+    DOCUMENT_IMPORT("document_import", "Document Import", "Active (TXT / DOCX / Text & Scanned PDF)"),
     TEXT_EDITOR("text_editor", "Text Editor", "Active (Find & Undo/Redo)"),
     HANDWRITING_PROFILES("handwriting_profiles", "Handwriting Profiles", "Active (Personal Capture & JSON Import)"),
     PAGE_CONFIG("page_config", "Page Configuration", "Active (Presets & Ruling)"),
@@ -55,7 +58,10 @@ enum class AppRoute(val route: String, val title: String, val phaseLabel: String
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HandWriteNavHost(viewModel: MainViewModel) {
+fun HandWriteNavHost(
+    viewModel: MainViewModel,
+    scannerViewModel: ScannerViewModel,
+) {
     val navController = rememberNavController()
     val projects by viewModel.projects.collectAsState()
     val machines by viewModel.machineProfiles.collectAsState()
@@ -175,11 +181,21 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
             }
         }
 
+        composable(AppRoute.SCANNER.route) {
+            ScannerScreen(
+                scannerVm = scannerViewModel,
+                mainVm = viewModel,
+                onBack = { navController.popBackStack() },
+                onOpenTextEditor = { navController.navigate(AppRoute.TEXT_EDITOR.route) },
+            )
+        }
+
         composable(AppRoute.DOCUMENT_IMPORT.route) {
             DocumentImportScreen(
                 viewModel = viewModel,
                 onBack = { navController.popBackStack() },
                 onImportedOpenEditor = { navController.navigate(AppRoute.TEXT_EDITOR.route) },
+                onOpenScanner = { navController.navigate(AppRoute.SCANNER.route) },
             )
         }
 

@@ -70,3 +70,30 @@ interface AppSettingDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(setting: AppSettingEntity)
 }
+
+@Dao
+interface ScanSessionDao {
+    @Query("SELECT * FROM scan_sessions ORDER BY updated_at_ms DESC")
+    fun observeSessions(): Flow<List<ScanSessionEntity>>
+
+    @Query("SELECT * FROM scan_pages WHERE session_id = :sessionId ORDER BY order_index ASC")
+    fun observePages(sessionId: String): Flow<List<ScanPageEntity>>
+
+    @Query("SELECT * FROM scan_pages WHERE session_id = :sessionId ORDER BY order_index ASC")
+    suspend fun getPages(sessionId: String): List<ScanPageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSession(session: ScanSessionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPage(page: ScanPageEntity): Long
+
+    @Update
+    suspend fun updatePage(page: ScanPageEntity)
+
+    @Delete
+    suspend fun deletePage(page: ScanPageEntity)
+
+    @Delete
+    suspend fun deleteSession(session: ScanSessionEntity)
+}

@@ -9,8 +9,9 @@
 | Coordinate Transforms (`pen = nozzle + offset`) | `core/geometry/transforms.py` | **Ported & unit-tested in Kotlin** | Phase 1 (complete) |
 | Secondary Stroke Elimination (`f,i,j,t,T`) | `core/handwriting/synthesizer.py` | **Ported & unit-tested in Kotlin** | Phase 1 (complete) |
 | Offline-First / No Cloud Backup | Local-only | **Enforced in Manifest & XML rules** | Phase 1 (complete) |
-| Document Import (TXT/PDF/DOCX) | Implemented | **SAF TXT, DOCX (`ZipInputStream`+`XmlPullParser`), and text-based PDF** | Phase 3 (complete) |
-| Handwritten PDF OCR (TrOCR) | PyTorch CPU | Not supported offline on Android (explicitly rejected; see `ENGINE_COMPATIBILITY.md`) | Deferred |
+| Document Import (TXT/PDF/DOCX) | Implemented | **SAF TXT, DOCX, text-based PDF, & scanned PDF (`PdfRenderer` + offline ML Kit OCR)** | v1.1.0 (complete) |
+| Handwritten PDF OCR (TrOCR) | PyTorch CPU | **Bundled Google ML Kit Latin v16.0.1** (printed text offline; cursive handwriting accuracy unverified) | v1.1.0 (partial) |
+| Built-In Document Scanner & Photo-to-PDF | N/A | **CameraX, Photo Picker, edge detect, homography crop, filters, `Save PDF`, `Process Directly`** | v1.1.0 (complete) |
 | Text Editor + Find/Search | Implemented | **Implemented in Compose** (Undo/Redo, literal search, wrap-around) | Phase 2 (complete) |
 | Page Config (A5/Record/Assignment/Margins) | Implemented | **Implemented in Compose** (presets, ruling, scale, spacing, slant, variation, humanization, fast mode, continuity) | Phase 3 (complete) |
 | Handwriting Profile Manager | Implemented | **Create/Rename/Delete/Select + Touchscreen capture + compatible JSON import** (on-device PyTorch training not supported) | Phase 3 (partial) |
