@@ -48,9 +48,12 @@ class _EmptySpacePreviewCanvas(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#E7F2E5"))
+        bg = self.palette().window().color()
+        if not bg.isValid():
+            bg = QColor("#1a1a1e")
+        p.fillRect(self.rect(), bg)
         if self._page is None:
-            p.setPen(QColor("#5B7160"))
+            p.setPen(self.palette().text().color())
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Select a region to preview")
             return
 

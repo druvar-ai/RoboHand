@@ -56,38 +56,38 @@ LIGHT_GREEN_PALETTE = ThemePalette(
 
 DARK_PALETTE = ThemePalette(
     name="dark",
-    main_bg="#0f172a",
-    secondary_bg="#1e293b",
-    sidebar_bg="#111827",
-    card_bg="#1e293b",
-    primary_accent="#2563eb",
-    primary_accent_hover="#3b82f6",
-    secondary_accent="#334155",
-    border="#334155",
-    primary_text="#e2e8f0",
-    secondary_text="#94a3b8",
-    success="#10b981",
+    main_bg="#141416",
+    secondary_bg="#1e1e22",
+    sidebar_bg="#18181b",
+    card_bg="#202024",
+    primary_accent="#3b82f6",
+    primary_accent_hover="#60a5fa",
+    secondary_accent="#34343a",
+    border="#34343a",
+    primary_text="#eceef1",
+    secondary_text="#a1a6b0",
+    success="#22c55e",
     warning="#f59e0b",
     error="#ef4444",
-    canvas_viewport_bg="#1e293b",
+    canvas_viewport_bg="#1a1a1e",
     canvas_paper_bg="#ffffff",
-    canvas_grid="#475569",
-    canvas_stroke_ink="#1e3a8a",
+    canvas_grid="#3f3f46",
+    canvas_stroke_ink="#1e293b",
     canvas_diagram_ink="#0f766e",
     canvas_pen_up="#f97316",
 )
 
 
 def _build_stylesheet(p: ThemePalette, *, is_light: bool) -> str:
-    input_bg = p.card_bg if is_light else p.main_bg
-    alt_row = p.secondary_bg if is_light else "#162032"
-    hover_nav = p.secondary_bg if is_light else "#1e293b"
-    sec_btn_bg = p.secondary_bg if is_light else "#334155"
-    sec_btn_hover = p.secondary_accent if is_light else "#475569"
-    sec_btn_text = p.primary_text if is_light else "#e2e8f0"
+    input_bg = p.card_bg if is_light else "#16161a"
+    alt_row = p.secondary_bg if is_light else "#1b1b1f"
+    hover_nav = p.secondary_bg if is_light else "#26262b"
+    sec_btn_bg = p.secondary_bg if is_light else "#2a2a30"
+    sec_btn_hover = p.secondary_accent if is_light else "#3a3a42"
+    sec_btn_text = p.primary_text if is_light else "#eceef1"
     group_title_color = p.primary_accent if is_light else "#93c5fd"
-    disabled_bg = p.border if is_light else "#334155"
-    disabled_fg = p.secondary_text if is_light else "#64748b"
+    disabled_bg = p.border if is_light else "#27272c"
+    disabled_fg = p.secondary_text if is_light else "#6b7280"
 
     return f"""
 QMainWindow, QWidget, QDialog {{
@@ -392,6 +392,72 @@ QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
     border-radius: 5px;
     min-height: 24px;
     min-width: 24px;
+}}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{
+    background-color: {p.secondary_text};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+    height: 0px;
+    background: none;
+}}
+QSlider::groove:horizontal {{
+    height: 6px;
+    background: {p.secondary_bg};
+    border: 1px solid {p.border};
+    border-radius: 3px;
+}}
+QSlider::sub-page:horizontal {{
+    background: {p.primary_accent};
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    background: {p.primary_text};
+    border: 1.5px solid {p.primary_accent};
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 8px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: #FFFFFF;
+    border-color: {p.primary_accent_hover};
+}}
+QSlider::handle:horizontal:disabled {{
+    background: {disabled_bg};
+    border-color: {p.border};
+}}
+QSplitter::handle {{
+    background-color: {p.border};
+}}
+QMessageBox {{
+    background-color: {p.main_bg};
+    color: {p.primary_text};
+}}
+QToolTip {{
+    background-color: {p.card_bg};
+    color: {p.primary_text};
+    border: 1px solid {p.border};
+    padding: 4px 8px;
+    border-radius: 4px;
+}}
+QComboBox QAbstractItemView::item {{
+    padding: 5px 8px;
+    color: {p.primary_text};
+}}
+QComboBox QAbstractItemView::item:hover {{
+    background-color: {hover_nav};
+}}
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+    background-color: {p.secondary_bg};
+    border-left: 1px solid {p.border};
+    width: 18px;
+}}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {sec_btn_hover};
 }}
 QStatusBar {{
     background-color: {p.sidebar_bg};

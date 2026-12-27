@@ -33,7 +33,7 @@ class AppConfig(BaseModel):
     app_version: str = "1.0.0"
 
     workspace_root: Path = Field(default_factory=default_workspace_root)
-    theme: Literal["light_green", "light", "dark"] = "light_green"
+    theme: Literal["light_green", "light", "dark"] = "dark"
     random_seed: int = Field(default=42, ge=0, le=2**31 - 1)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 

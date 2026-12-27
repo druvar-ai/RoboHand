@@ -107,8 +107,11 @@ class HandwritingPreviewPage(BasePage):
 
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
-        self._debounce_timer.setInterval(180)
-        self._debounce_timer.timeout.connect(self._regenerate_from_controls)
+        self._debounce_timer.setInterval(300)
+        self._debounce_timer.timeout.connect(lambda: self._regenerate_from_controls(async_mode=True))
+        self._regen_seq: int = 0
+        self._regen_in_flight: bool = False
+        self._regen_pending: bool = False
 
         # --- Top Header Actions ---
         back_cfg_btn = QPushButton("← Page Config")
@@ -709,7 +712,13 @@ class HandwritingPreviewPage(BasePage):
         new_hum = st.synthesis_config.humanization.apply_preset(preset_name)  # type: ignore[arg-type]
         self.apply_humanization_settings(new_hum)
 
-    def _on_hum_slider_changed(self, field_name: str, value: int) -> None:
+    def _on_hum_slider_changed(
+        self,
+        field_name: str,
+        value: int,
+        *,
+        source_slider: QSlider | None = None,
+    ) -> None:
         if self._syncing_controls:
             return
         sl, lbl, unit = self._hum_sliders[field_name]
@@ -749,18 +758,22 @@ class HandwritingPreviewPage(BasePage):
                 self._full_preview_window.canvas.set_stroke_thickness_pct(value)
             return
 
-        if sl.isSliderDown():
-            self._debounce_timer.start()
+        # Always debounce interactive slider movement and check the ACTUAL slider being dragged
+        # (fixes bug where dragging scale_slider checked the hidden/separate hum slider's isSliderDown()).
+        _active_sl = source_slider if source_slider is not None else sl
+        self._regen_seq += 1
+        if _active_sl.isSliderDown():
+            self._debounce_timer.setInterval(300)
         else:
-            self._debounce_timer.stop()
-            self._regenerate_from_controls()
+            self._debounce_timer.setInterval(220)
+        self._debounce_timer.start()
 
     def _on_hum_slider_released(self) -> None:
         if self._debounce_timer.isActive():
             self._debounce_timer.stop()
-            self._regenerate_from_controls()
+            self._regenerate_from_controls(async_mode=True)
 
-    def apply_humanization_settings(self, hum: HumanizationSettings) -> None:
+    def apply_humanization_settings(self, hum: HumanizationSettings, *, async_mode: bool = False) -> None:
         st = self.container.active_state
         st.synthesis_config.humanization = hum
         st.synthesis_config.natural_variation = hum.natural_variation_pct / 100.0
@@ -770,7 +783,7 @@ class HandwritingPreviewPage(BasePage):
         self.preview_widget.set_stroke_thickness_pct(hum.stroke_thickness_pct)
         self._sync_all_controls(hum)
         self._refresh_overflow_bar()
-        self._regenerate_from_controls()
+        self._regenerate_from_controls(async_mode=async_mode)
 
     def reset_humanization_settings(self) -> None:
         self.apply_humanization_settings(HumanizationSettings.defaults())
@@ -779,19 +792,19 @@ class HandwritingPreviewPage(BasePage):
         st = self.container.active_state
         st.synthesis_config.seed = random.randint(1, 99999999)
         st.dirty = True
-        self._regenerate_from_controls()
+        self._regenerate_from_controls(async_mode=True)
 
-    def _regenerate_from_controls(self) -> None:
+    def _commit_regenerated_result(
+        self,
+        drawing_doc,
+        trajectories,
+        *,
+        text_rev: int,
+    ) -> None:
         st = self.container.active_state
-        if not st.document_text.strip() and not st.detected_diagrams:
-            return
-        if not st.page_config.is_confirmed and st.trajectories is None:
-            return
-
-        drawing_doc, trajectories = generate_trajectories_sync(self.container)
         st.drawing_document = drawing_doc
         st.trajectories = trajectories
-        st.generated_text_revision = int(getattr(st, "_text_revision", 0))
+        st.generated_text_revision = text_rev
         st.selected_element_kind = ""
         st.selected_element_id = ""
         current_page = min(max(0, st.selected_page_index), max(0, len(trajectories.pages) - 1))
@@ -811,6 +824,66 @@ class HandwritingPreviewPage(BasePage):
             f"{trajectories.total_writing_length_mm():.1f} mm writing path, seed={trajectories.seed})."
         )
 
+    def _regenerate_from_controls(self, *, async_mode: bool = False) -> None:
+        st = self.container.active_state
+        if not st.document_text.strip() and not st.detected_diagrams:
+            return
+        if not st.page_config.is_confirmed and st.trajectories is None:
+            return
+
+        if not async_mode:
+            self._regen_seq += 1
+            text_rev = int(getattr(st, "_text_revision", 0))
+            drawing_doc, trajectories = generate_trajectories_sync(self.container)
+            self._commit_regenerated_result(drawing_doc, trajectories, text_rev=text_rev)
+            return
+
+        # Single-flight + latest-request-wins async background synthesis:
+        # Never block the Qt main thread and never pile up concurrent regeneration jobs.
+        if self._regen_in_flight:
+            self._regen_pending = True
+            return
+
+        self._regen_in_flight = True
+        self._regen_pending = False
+        req_seq = self._regen_seq
+        expected_text = st.document_text
+        expected_text_rev = int(getattr(st, "_text_revision", 0))
+
+        def _work():
+            return generate_trajectories_sync(self.container, text_override=expected_text)
+
+        def _done(result) -> None:
+            self._regen_in_flight = False
+            cur_st = self.container.active_state
+            cur_text_rev = int(getattr(cur_st, "_text_revision", 0))
+            is_stale = (
+                req_seq != self._regen_seq
+                or self._regen_pending
+                or cur_text_rev != expected_text_rev
+                or cur_st.document_text != expected_text
+            )
+            if is_stale:
+                if self._regen_pending:
+                    self._regen_pending = False
+                    self._regenerate_from_controls(async_mode=True)
+                return
+            drawing_doc, trajectories = result
+            self._commit_regenerated_result(drawing_doc, trajectories, text_rev=expected_text_rev)
+
+        def _err(_msg: str) -> None:
+            self._regen_in_flight = False
+            if self._regen_pending:
+                self._regen_pending = False
+                self._regenerate_from_controls(async_mode=True)
+
+        self.run_background(
+            _work,
+            busy_message="Updating handwriting preview...",
+            on_success=_done,
+            on_error=_err,
+        )
+
     # --- Quick Size Strip Handlers ---
     def nudge_scale(self, delta: int) -> None:
         snapped = round((self.scale_spin.value() + delta) / 5.0) * 5
@@ -820,7 +893,7 @@ class HandwritingPreviewPage(BasePage):
         if self._syncing_controls:
             return
         snapped = max(50, min(200, int(round(value / 5.0) * 5)))
-        self._on_hum_slider_changed("handwriting_scale_pct", snapped)
+        self._on_hum_slider_changed("handwriting_scale_pct", snapped, source_slider=self.scale_slider)
 
     def _on_size_slider_released(self) -> None:
         self._on_hum_slider_released()
