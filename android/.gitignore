@@ -1,0 +1,25 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local machine & IDE configuration
+local.properties
+*.iml
+.idea/
+
+# Keystores & signing credentials
+*.jks
+*.keystore
+keystore.properties
+
+# Private runtime data, DBs, generated docs & samples
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.gcode
+samples/
