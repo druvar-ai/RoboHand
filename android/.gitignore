@@ -1,25 +1,54 @@
-# Gradle & build outputs
+# Gradle & Kotlin build outputs
 .gradle/
+.kotlin/
 build/
 app/build/
 captures/
 .externalNativeBuild/
 .cxx/
 
+# Generated binaries & debug captures
+*.apk
+*.aab
+*.dex
+*.hprof
+*.log
+
 # Local machine & IDE configuration
 local.properties
 *.iml
 .idea/
+.vscode/
+.DS_Store
+Thumbs.db
 
 # Keystores & signing credentials
 *.jks
 *.keystore
+*.pem
+*.key
 keystore.properties
+signing.properties
+.env
+.env.*
 
-# Private runtime data, DBs, generated docs & samples
+# Private runtime data, DBs, scans, backups, generated docs & samples
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
+*.sqlite3
 *.gcode
+*.hwsg
+*.zip
+scans/
+backups/
 samples/
+profiles/
+tmp/
+*.tmp
+*.bak
+
+# Explicitly preserve required Gradle wrapper JAR
+!gradle/wrapper/gradle-wrapper.jar
