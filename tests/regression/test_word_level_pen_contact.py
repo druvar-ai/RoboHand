@@ -151,7 +151,7 @@ def test_j_significance_single_continuous_interval_single_and_multipass() -> Non
     m = _load_saved_machine()
     pc = PageConfig(preset="A5", margin_left_mm=0.0, margin_right_mm=12.0, margin_top_mm=14.0, margin_bottom_mm=14.0, is_confirmed=True)
     traj = HandwritingSynthesizer().synthesize("significance", config=SynthesisConfig.from_page_config(pc))
-    assert len(traj.pages[0].strokes) >= 10
+    assert len(traj.pages[0].strokes) >= 5
     zp = m.resolve_z_profile(None)
 
     for mp in (False, True):

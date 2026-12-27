@@ -140,6 +140,26 @@ class SynthesisConfig(BaseModel):
         )
 
 
+_SECONDARY_STROKE_CHARS: frozenset[str] = frozenset({"f", "i", "j", "t", "T"})
+
+
+def _eliminate_secondary_strokes(ch: str, char_strokes: list[VectorStroke]) -> list[VectorStroke]:
+    """Omit secondary strokes (dots on i/j, crossbars on t/f/T) keeping only the primary stem.
+
+    Uses semantic character identity (never blind coordinate/length filtering).
+    Punctuation, symbols, and all other characters are returned untouched.
+    """
+    if len(char_strokes) <= 1 or ch not in _SECONDARY_STROKE_CHARS:
+        return char_strokes
+    if ch == "T":
+        # Uppercase T template stores crossbar first (y=-1.0) and vertical stem second;
+        # always retain the stroke with the largest vertical span (the stem).
+        stem = max(char_strokes, key=lambda s: s.bounding_box()[3] - s.bounding_box()[1])
+        return [stem]
+    # For lowercase f, i, j, t: stroke[0] is the primary stem; stroke[1:] are dot/crossbar.
+    return [char_strokes[0]]
+
+
 class HandwritingSynthesizer:
     """Converts input text into multi-page personalized vector pen trajectories."""
 
@@ -624,6 +644,9 @@ class HandwritingSynthesizer:
                 cleaned = clean_stroke(ts, min_distance=0.02)
                 if cleaned is not None:
                     char_strokes.append(cleaned)
+
+            if hum.omit_secondary_strokes and char_strokes:
+                char_strokes = _eliminate_secondary_strokes(mapped_ch, char_strokes)
 
             do_connect = False
             conn_pattern = None

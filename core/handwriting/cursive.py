@@ -31,6 +31,7 @@ class HumanizationSettings(BaseModel):
     entry_exit_length_pct: int = Field(default=100, ge=0, le=200)
     stroke_thickness_pct: int = Field(default=100, ge=50, le=150)
     handwriting_scale_pct: int = Field(default=100, ge=50, le=200)
+    omit_secondary_strokes: bool = True
 
     def apply_preset(self, preset: PresetName) -> "HumanizationSettings":
         """Return a new HumanizationSettings configured with the chosen starting preset."""
