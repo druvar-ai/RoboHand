@@ -2,7 +2,10 @@ package com.handwritestudio.app.ui.screens
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,9 +16,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -41,8 +46,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.handwritestudio.app.domain.editor.DocumentEditorOps
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
+
+private enum class PreviewTool { PAN, WORD, LINE }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,15 +64,19 @@ fun HandwritingPreviewScreen(
     val pageIdx by viewModel.selectedPageIndex.collectAsState()
     val cfg by viewModel.pageConfig.collectAsState()
     val isGenerating by viewModel.isGenerating.collectAsState()
-    val selectedWordId by viewModel.selectedWordId.collectAsState()
+    val selectedWordIds by viewModel.selectedWordIds.collectAsState()
+    val selectedLineIds by viewModel.selectedLineIds.collectAsState()
+    val canUndo by viewModel.canUndoGeometry.collectAsState()
+    val canRedo by viewModel.canRedoGeometry.collectAsState()
 
+    var tool by remember { mutableStateOf(PreviewTool.PAN) }
+    var multiSelect by remember { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var canvasPx by remember { mutableStateOf(IntSize(1, 1)) }
 
     LaunchedEffect(Unit) {
-        if (pages.isEmpty()) {
-            viewModel.generateHandwritingNow()
-        }
+        if (pages.isEmpty()) viewModel.generateHandwritingNow()
     }
 
     val currentPage = pages.getOrNull(pageIdx)
@@ -71,58 +85,106 @@ fun HandwritingPreviewScreen(
     } else {
         (cfg.effectiveWidthMm() / cfg.effectiveHeightMm()).toFloat().coerceIn(0.4f, 2.5f)
     }
+    val hasSelection = selectedWordIds.isNotEmpty() || selectedLineIds.isNotEmpty()
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    val label = if (pages.isEmpty()) "Preview" else "Preview (${pageIdx + 1}/${pages.size})"
-                    Text(label)
+                    Text(if (pages.isEmpty()) "Preview" else "Preview (${pageIdx + 1}/${pages.size})")
                 },
                 navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
                 actions = {
-                    TextButton(onClick = {
-                        scale = 1f
-                        offset = Offset.Zero
-                    }) { Text("Reset Zoom") }
+                    TextButton(onClick = { viewModel.undoGeometry() }, enabled = canUndo) { Text("Undo") }
+                    TextButton(onClick = { viewModel.redoGeometry() }, enabled = canRedo) { Text("Redo") }
+                    TextButton(onClick = { scale = 1f; offset = Offset.Zero }) { Text("Reset") }
                 },
             )
         },
     ) { inner ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(inner).padding(12.dp),
+            modifier = Modifier.fillMaxSize().padding(inner).padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Tool & selection strip
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(selected = tool == PreviewTool.PAN, onClick = { tool = PreviewTool.PAN }, label = { Text("Pan/Zoom") })
+                FilterChip(selected = tool == PreviewTool.WORD, onClick = { tool = PreviewTool.WORD }, label = { Text("Select Word") })
+                FilterChip(selected = tool == PreviewTool.LINE, onClick = { tool = PreviewTool.LINE }, label = { Text("Select Line") })
+                FilterChip(selected = multiSelect, onClick = { multiSelect = !multiSelect }, label = { Text("Multi") })
+                if (hasSelection) {
+                    TextButton(onClick = { viewModel.clearSelection() }) { Text("Clear (${selectedWordIds.size + selectedLineIds.size})") }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
                     .background(Color(0xFF181A1F))
                     .clipToBounds()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(0.8f, 5f)
-                            scale = newScale
-                            offset += pan
-                        }
-                    },
+                    .then(
+                        if (tool == PreviewTool.PAN) {
+                            Modifier.pointerInput(Unit) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    scale = (scale * zoom).coerceIn(0.8f, 5f)
+                                    offset += pan
+                                }
+                            }
+                        } else Modifier
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 if (isGenerating && currentPage == null) {
                     CircularProgressIndicator()
                 } else if (currentPage != null) {
-                    // Always render physical paper on white surface even in dark mode
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
                             .aspectRatio(aspect)
+                            .onSizeChanged { canvasPx = it }
                             .graphicsLayer(
                                 scaleX = scale,
                                 scaleY = scale,
                                 translationX = offset.x,
                                 translationY = offset.y,
                             )
-                            .background(Color.White),
+                            .background(Color.White)
+                            .then(
+                                if (tool != PreviewTool.PAN) {
+                                    Modifier
+                                        .pointerInput(currentPage, tool, multiSelect, canvasPx) {
+                                            detectTapGestures { tap ->
+                                                val xMm = (tap.x / canvasPx.width.coerceAtLeast(1)) * currentPage.widthMm
+                                                val yMm = (tap.y / canvasPx.height.coerceAtLeast(1)) * currentPage.heightMm
+                                                if (tool == PreviewTool.WORD) {
+                                                    val wid = DocumentEditorOps.hitTestWordId(currentPage, xMm, yMm)
+                                                    if (wid != null) viewModel.toggleWordSelection(wid, multiSelect)
+                                                    else if (!multiSelect) viewModel.clearSelection()
+                                                } else {
+                                                    val lid = DocumentEditorOps.hitTestLineId(currentPage, xMm, yMm)
+                                                    if (lid != null) viewModel.toggleLineSelection(lid, multiSelect)
+                                                    else if (!multiSelect) viewModel.clearSelection()
+                                                }
+                                            }
+                                        }
+                                        .pointerInput(currentPage, canvasPx) {
+                                            detectDragGestures(
+                                                onDragStart = { viewModel.beginDragSnapshot() },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    val dxMm = (dragAmount.x / canvasPx.width.coerceAtLeast(1)) * currentPage.widthMm
+                                                    val dyMm = (dragAmount.y / canvasPx.height.coerceAtLeast(1)) * currentPage.heightMm
+                                                    viewModel.dragSelectedBy(dxMm, dyMm)
+                                                },
+                                            )
+                                        }
+                                } else Modifier
+                            ),
                     ) {
                         val sx = size.width / currentPage.widthMm.toFloat()
                         val sy = size.height / currentPage.heightMm.toFloat()
@@ -131,11 +193,10 @@ fun HandwritingPreviewScreen(
                             val stepMm = cfg.effectiveLineSpacingMm().toFloat().coerceAtLeast(3f)
                             var yMm = cfg.marginTopMm.toFloat()
                             while (yMm < currentPage.heightMm.toFloat() - cfg.marginBottomMm.toFloat()) {
-                                val yPx = yMm * sy
                                 drawLine(
                                     color = Color(0xFFD0DCEB),
-                                    start = Offset(0f, yPx),
-                                    end = Offset(size.width, yPx),
+                                    start = Offset(0f, yMm * sy),
+                                    end = Offset(size.width, yMm * sy),
                                     strokeWidth = 1f,
                                 )
                                 yMm += stepMm
@@ -157,17 +218,26 @@ fun HandwritingPreviewScreen(
                                     lineTo(p.x.toFloat() * sx, p.y.toFloat() * sy)
                                 }
                             }
-                            val color = if (selectedWordId != null && st.wordId == selectedWordId) {
-                                Color(0xFFD32F2F)
-                            } else {
-                                Color(0xFF1A237E)
-                            }
+                            val isSelected = (st.wordId != null && st.wordId in selectedWordIds) ||
+                                (st.lineId != null && st.lineId in selectedLineIds)
+                            val color = if (isSelected) Color(0xFFD32F2F) else Color(0xFF1A237E)
                             drawPath(path = path, color = color, style = inkStroke)
                         }
                     }
                 } else {
                     Text("No handwriting generated yet.", color = Color.LightGray)
                 }
+            }
+
+            // Editing actions strip
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(onClick = { viewModel.deleteSelected() }, enabled = hasSelection) { Text("Delete") }
+                OutlinedButton(onClick = { viewModel.moveSelectedToPage(-1) }, enabled = hasSelection && pageIdx > 0) { Text("To Prev Page") }
+                OutlinedButton(onClick = { viewModel.moveSelectedToPage(1) }, enabled = hasSelection && pageIdx < pages.lastIndex) { Text("To Next Page") }
+                OutlinedButton(onClick = { viewModel.compactCurrentPageEmptySpace() }, enabled = currentPage != null) { Text("Remove Empty Space") }
             }
 
             if (currentPage != null) {
@@ -179,10 +249,7 @@ fun HandwritingPreviewScreen(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { viewModel.selectPageIndex(pageIdx - 1) },
                     enabled = pageIdx > 0,
@@ -190,7 +257,7 @@ fun HandwritingPreviewScreen(
                 ) { Text("Prev Page") }
 
                 Button(
-                    onClick = { viewModel.generateHandwritingNow() },
+                    onClick = { viewModel.generateHandwritingNow(forceOverwriteManualEdits = true) },
                     modifier = Modifier.weight(1f),
                 ) { Text(if (isGenerating) "Generating..." else "Regenerate") }
 

@@ -32,23 +32,25 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.handwritestudio.app.ui.screens.DocumentImportScreen
+import com.handwritestudio.app.ui.screens.ExportScreen
 import com.handwritestudio.app.ui.screens.HandwritingPreviewScreen
+import com.handwritestudio.app.ui.screens.HandwritingProfilesScreen
 import com.handwritestudio.app.ui.screens.PageConfigScreen
 import com.handwritestudio.app.ui.screens.TextEditorScreen
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
 
 enum class AppRoute(val route: String, val title: String, val phaseLabel: String) {
-    HOME("home", "Home", "Phase 2 Active"),
+    HOME("home", "Home", "Phase 3 Active"),
     PROJECTS("projects", "Projects", "Active (Room SQLite)"),
-    DOCUMENT_IMPORT("document_import", "Document Import", "Active (SAF .txt Import)"),
+    DOCUMENT_IMPORT("document_import", "Document Import", "Active (TXT / DOCX / Text PDF)"),
     TEXT_EDITOR("text_editor", "Text Editor", "Active (Find & Undo/Redo)"),
+    HANDWRITING_PROFILES("handwriting_profiles", "Handwriting Profiles", "Active (Personal Capture & JSON Import)"),
     PAGE_CONFIG("page_config", "Page Configuration", "Active (Presets & Ruling)"),
-    HANDWRITING_SETTINGS("handwriting_settings", "Handwriting Settings", "Active (Scale & Fast Mode)"),
-    HANDWRITING_PREVIEW("handwriting_preview", "Handwriting Preview", "Active (Vector Canvas)"),
-    HANDWRITING_PROFILES("handwriting_profiles", "Handwriting Profiles", "Phase 3 Planned"),
-    PRINTER_CONFIG("printer_config", "Printer Configuration", "Phase 4 Planned"),
-    EXPORT("export", "Export (PDF & G-Code)", "Phase 4 Planned"),
-    SETTINGS("settings", "Application Settings", "Phase 1 Foundation"),
+    HANDWRITING_SETTINGS("handwriting_settings", "Handwriting Settings", "Active (Slant, Spacing, Continuity)"),
+    HANDWRITING_PREVIEW("handwriting_preview", "Handwriting Preview", "Active (Select, Drag, Edit, Compact)"),
+    EXPORT("export", "Export (PDF & G-Code)", "Active (Vector PDF & Single .gcode)"),
+    PRINTER_CONFIG("printer_config", "Printer Configuration", "Kobra 2 Neo Seeded"),
+    SETTINGS("settings", "Application Settings", "Offline-First Policy"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -59,6 +61,7 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
     val machines by viewModel.machineProfiles.collectAsState()
     val status by viewModel.statusMessage.collectAsState()
     val activeProject by viewModel.activeProject.collectAsState()
+    val activeProfile by viewModel.activeProfileEntity.collectAsState()
 
     NavHost(navController = navController, startDestination = AppRoute.HOME.route) {
         composable(AppRoute.HOME.route) {
@@ -80,13 +83,12 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
                             text = "Projects: ${projects.size}  |  Machines: ${machines.size}  |  Engine: ${if (viewModel.engineReadyOffline) "Ready" else "Missing"}",
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        if (activeProject != null) {
-                            Text(
-                                text = "Active project: ${activeProject?.name}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
+                        Text(
+                            text = "Profile: ${activeProfile?.name ?: "Default Parametric"}" +
+                                (activeProject?.let { "  |  Project: ${it.name}" } ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                     items(AppRoute.entries.filter { it != AppRoute.HOME }) { dest ->
                         Card(
@@ -189,6 +191,13 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
             )
         }
 
+        composable(AppRoute.HANDWRITING_PROFILES.route) {
+            HandwritingProfilesScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
         composable(AppRoute.PAGE_CONFIG.route) {
             PageConfigScreen(
                 viewModel = viewModel,
@@ -212,12 +221,14 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
             )
         }
 
-        listOf(
-            AppRoute.HANDWRITING_PROFILES,
-            AppRoute.PRINTER_CONFIG,
-            AppRoute.EXPORT,
-            AppRoute.SETTINGS,
-        ).forEach { dest ->
+        composable(AppRoute.EXPORT.route) {
+            ExportScreen(
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        listOf(AppRoute.PRINTER_CONFIG, AppRoute.SETTINGS).forEach { dest ->
             composable(dest.route) {
                 Scaffold(
                     topBar = {
@@ -236,7 +247,11 @@ fun HandWriteNavHost(viewModel: MainViewModel) {
                             if (dest == AppRoute.SETTINGS) {
                                 "Offline-first storage active. No INTERNET permission declared; allowBackup=false. Engine: ${viewModel.engineId}."
                             } else {
-                                "Status: ${dest.phaseLabel}. This screen is wired into offline-first navigation and will be implemented in the corresponding phase."
+                                "Seeded machine: Anycubic Kobra 2 Neo\n" +
+                                    "origin_x=50 mm, origin_y=10 mm\n" +
+                                    "pen_offset_x=+50 mm, pen_offset_z=-10 mm\n" +
+                                    "usable X[0, 210], Y[10, 210] mm\n" +
+                                    "speeds: writing F2100, travel F5400, Z F600 mm/min"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

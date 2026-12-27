@@ -145,12 +145,29 @@ class NativeHandwritingEngineTest {
     }
 
     @Test
-    fun significance_preservesSingleWordIdAcrossAllStrokes() = runTest {
+    fun significance_preservesSingleWordIdAndSingleContinuousStroke() = runTest {
         val engine = NativeHandwritingEngine(loadGlyphMapFromAssets())
-        val pages = engine.synthesize(SynthesisRequest(text = "significance")).getOrThrow()
+        val pages = engine.synthesize(
+            SynthesisRequest(text = "significance", continuousWordPaths = true, omitSecondaryStrokes = true)
+        ).getOrThrow()
         assertEquals(1, pages.size)
         val wordIds = pages[0].strokes.mapNotNull { it.wordId }.distinct()
         assertEquals(1, wordIds.size)
+        // True continuous word-level writing: ONE pen-down stroke for the entire word "significance"
+        assertEquals(1, pages[0].strokes.size)
+        assertTrue(pages[0].strokes[0].points.size > 20)
+    }
+
+    @Test
+    fun differentPersonalProfiles_produceDifferentGeometry() = runTest {
+        val engine = NativeHandwritingEngine(loadGlyphMapFromAssets())
+        val p1 = engine.synthesize(
+            SynthesisRequest(text = "Hello", slantDeg = -10.0, charSpacingFactor = 0.85, humanization = 0.0)
+        ).getOrThrow()[0].strokes.flatMap { it.points }
+        val p2 = engine.synthesize(
+            SynthesisRequest(text = "Hello", slantDeg = 12.0, charSpacingFactor = 1.35, humanization = 0.0)
+        ).getOrThrow()[0].strokes.flatMap { it.points }
+        assertTrue("Expected different stroke x-bounds for distinct profiles", p1.last().x != p2.last().x)
     }
 
     @Test
@@ -165,12 +182,20 @@ class NativeHandwritingEngineTest {
     @Test
     fun secondaryStrokeElimination_reducesStrokesOnTargetCharsOnly() = runTest {
         val engine = NativeHandwritingEngine(loadGlyphMapFromAssets())
-        val withOmit = engine.synthesize(SynthesisRequest(text = "fijtT", omitSecondaryStrokes = true)).getOrThrow()
-        val withoutOmit = engine.synthesize(SynthesisRequest(text = "fijtT", omitSecondaryStrokes = false)).getOrThrow()
+        val withOmit = engine.synthesize(
+            SynthesisRequest(text = "fijtT", omitSecondaryStrokes = true, continuousWordPaths = false)
+        ).getOrThrow()
+        val withoutOmit = engine.synthesize(
+            SynthesisRequest(text = "fijtT", omitSecondaryStrokes = false, continuousWordPaths = false)
+        ).getOrThrow()
         assertTrue(withOmit[0].strokes.size < withoutOmit[0].strokes.size)
 
-        val punctOmit = engine.synthesize(SynthesisRequest(text = ".,!?;:", omitSecondaryStrokes = true)).getOrThrow()
-        val punctKeep = engine.synthesize(SynthesisRequest(text = ".,!?;:", omitSecondaryStrokes = false)).getOrThrow()
+        val punctOmit = engine.synthesize(
+            SynthesisRequest(text = ".,!?;:", omitSecondaryStrokes = true, continuousWordPaths = false)
+        ).getOrThrow()
+        val punctKeep = engine.synthesize(
+            SynthesisRequest(text = ".,!?;:", omitSecondaryStrokes = false, continuousWordPaths = false)
+        ).getOrThrow()
         assertEquals(punctKeep[0].strokes.size, punctOmit[0].strokes.size)
     }
 

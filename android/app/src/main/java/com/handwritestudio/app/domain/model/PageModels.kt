@@ -27,7 +27,14 @@ data class PageConfig(
     val ruleSpacingMm: Double = 8.0,
     val unruledLineSpacingMm: Double = 10.0,
     val handwritingScalePct: Int = 100,
+    val charSpacingFactor: Double = 1.0,
+    val wordSpacingFactor: Double = 1.0,
+    val slantDeg: Double = 0.0,
+    val baselineVariationMm: Double = 0.18,
+    val strokeVariationMm: Double = 0.0,
+    val humanization: Double = 0.2,
     val omitSecondaryStrokes: Boolean = true,
+    val continuousWordPaths: Boolean = true,
 ) {
     fun effectiveWidthMm(): Double = if (orientation == "landscape") heightMm else widthMm
     fun effectiveHeightMm(): Double = if (orientation == "landscape") widthMm else heightMm

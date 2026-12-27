@@ -69,6 +69,62 @@ class HandWriteRepository(
         )
     }
 
+    suspend fun createHandwritingProfile(
+        name: String,
+        description: String = "",
+        initialJson: String = "{}",
+        templateCount: Int = 0,
+    ): Long = withContext(Dispatchers.IO) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "Profile name cannot be empty." }
+        val slug = cleanName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48)
+        val file = File(fileStore.profilesDir, "${slug}_${System.currentTimeMillis()}.json")
+        fileStore.atomicWriteText(file, initialJson)
+        db.handwritingProfileDao().insert(
+            HandwritingProfileEntity(
+                name = cleanName,
+                description = description.trim(),
+                profileJsonPath = file.absolutePath,
+                templateCount = templateCount,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+        )
+    }
+
+    suspend fun renameHandwritingProfile(profile: HandwritingProfileEntity, newName: String) =
+        withContext(Dispatchers.IO) {
+            val clean = newName.trim()
+            require(clean.isNotEmpty()) { "Profile name cannot be empty." }
+            db.handwritingProfileDao().update(
+                profile.copy(name = clean, updatedAtMs = System.currentTimeMillis())
+            )
+        }
+
+    suspend fun updateHandwritingProfileData(
+        profile: HandwritingProfileEntity,
+        profileJson: String,
+        templateCount: Int,
+        featuresJson: String = "{}",
+    ) = withContext(Dispatchers.IO) {
+        fileStore.atomicWriteText(File(profile.profileJsonPath), profileJson)
+        db.handwritingProfileDao().update(
+            profile.copy(
+                templateCount = templateCount,
+                featuresJson = featuresJson,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+        )
+    }
+
+    suspend fun deleteHandwritingProfile(profile: HandwritingProfileEntity) = withContext(Dispatchers.IO) {
+        db.handwritingProfileDao().delete(profile)
+        val file = File(profile.profileJsonPath)
+        val canonicalRoot = fileStore.profilesDir.canonicalPath
+        if (file.canonicalPath.startsWith(canonicalRoot + File.separator) && file.exists()) {
+            file.delete()
+        }
+    }
+
     suspend fun getSetting(key: String): String? = withContext(Dispatchers.IO) {
         db.appSettingDao().get(key)
     }

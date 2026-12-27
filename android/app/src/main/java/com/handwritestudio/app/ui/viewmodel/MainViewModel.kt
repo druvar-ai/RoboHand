@@ -3,17 +3,23 @@ package com.handwritestudio.app.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.handwritestudio.app.data.db.HandwritingProfileEntity
 import com.handwritestudio.app.data.db.MachineProfileEntity
 import com.handwritestudio.app.data.db.ProjectEntity
 import com.handwritestudio.app.data.repository.HandWriteRepository
 import com.handwritestudio.app.data.storage.LocalFileStore
+import com.handwritestudio.app.domain.editor.DocumentEditorOps
 import com.handwritestudio.app.domain.editor.SearchMatch
 import com.handwritestudio.app.domain.editor.TextSearchHelper
 import com.handwritestudio.app.domain.engine.HandwritingEngine
 import com.handwritestudio.app.domain.engine.SynthesisRequest
 import com.handwritestudio.app.domain.engine.SynthesizedPage
+import com.handwritestudio.app.domain.export.FinalHandwrittenDocument
+import com.handwritestudio.app.domain.gcode.Point2D
 import com.handwritestudio.app.domain.model.PageConfig
 import com.handwritestudio.app.domain.model.PaperPreset
+import com.handwritestudio.app.domain.profile.PersonalHandwritingProfile
+import com.handwritestudio.app.domain.profile.PersonalStyleFeatures
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -36,6 +42,10 @@ class MainViewModel(
     val projects: StateFlow<List<ProjectEntity>> = repository.observeProjects()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val handwritingProfiles: StateFlow<List<HandwritingProfileEntity>> =
+        repository.observeHandwritingProfiles()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val machineProfiles: StateFlow<List<MachineProfileEntity>> = repository.observeMachineProfiles()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -44,6 +54,12 @@ class MainViewModel(
 
     private val _activeProject = MutableStateFlow<ProjectEntity?>(null)
     val activeProject: StateFlow<ProjectEntity?> = _activeProject.asStateFlow()
+
+    private val _activeProfileEntity = MutableStateFlow<HandwritingProfileEntity?>(null)
+    val activeProfileEntity: StateFlow<HandwritingProfileEntity?> = _activeProfileEntity.asStateFlow()
+
+    private val _activeProfileData = MutableStateFlow<PersonalHandwritingProfile?>(null)
+    val activeProfileData: StateFlow<PersonalHandwritingProfile?> = _activeProfileData.asStateFlow()
 
     private val _editorText = MutableStateFlow("Hello, my name is significance lowercase.")
     val editorText: StateFlow<String> = _editorText.asStateFlow()
@@ -63,6 +79,9 @@ class MainViewModel(
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
 
+    private val _hasManualEdits = MutableStateFlow(false)
+    val hasManualEdits: StateFlow<Boolean> = _hasManualEdits.asStateFlow()
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -72,8 +91,22 @@ class MainViewModel(
     private val _activeSearchIndex = MutableStateFlow(-1)
     val activeSearchIndex: StateFlow<Int> = _activeSearchIndex.asStateFlow()
 
-    private val _selectedWordId = MutableStateFlow<String?>(null)
-    val selectedWordId: StateFlow<String?> = _selectedWordId.asStateFlow()
+    // Authoritative multi-selection sets
+    private val _selectedWordIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedWordIds: StateFlow<Set<String>> = _selectedWordIds.asStateFlow()
+
+    private val _selectedLineIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedLineIds: StateFlow<Set<String>> = _selectedLineIds.asStateFlow()
+
+    // Document-level undo/redo for interactive geometry edits
+    private val geometryUndoStack = ArrayDeque<List<SynthesizedPage>>()
+    private val geometryRedoStack = ArrayDeque<List<SynthesizedPage>>()
+
+    private val _canUndoGeometry = MutableStateFlow(false)
+    val canUndoGeometry: StateFlow<Boolean> = _canUndoGeometry.asStateFlow()
+
+    private val _canRedoGeometry = MutableStateFlow(false)
+    val canRedoGeometry: StateFlow<Boolean> = _canRedoGeometry.asStateFlow()
 
     private val requestCounter = AtomicLong(0L)
     private var generationJob: Job? = null
@@ -81,6 +114,7 @@ class MainViewModel(
     val engineId: String get() = engine.engineId
     val engineReadyOffline: Boolean get() = engine.isReadyOffline
 
+    // --- Projects ---
     fun createProject(name: String) {
         viewModelScope.launch {
             runCatching { repository.createProject(name) }
@@ -119,6 +153,129 @@ class MainViewModel(
         }
     }
 
+    // --- Personal Handwriting Profiles ---
+    fun createPersonalProfile(name: String, features: PersonalStyleFeatures = PersonalStyleFeatures()) {
+        viewModelScope.launch {
+            val profileData = PersonalHandwritingProfile(name = name.trim(), features = features)
+            runCatching {
+                repository.createHandwritingProfile(
+                    name = profileData.name,
+                    initialJson = profileData.toJsonString(),
+                    templateCount = 0,
+                )
+            }.onSuccess {
+                _statusMessage.value = "Created personal profile '${profileData.name}'."
+            }.onFailure {
+                _statusMessage.value = "Create profile failed: ${it.message}"
+            }
+        }
+    }
+
+    fun renamePersonalProfile(entity: HandwritingProfileEntity, newName: String) {
+        viewModelScope.launch {
+            runCatching { repository.renameHandwritingProfile(entity, newName) }
+                .onSuccess {
+                    if (_activeProfileEntity.value?.id == entity.id) {
+                        _activeProfileEntity.value = entity.copy(name = newName.trim())
+                    }
+                    _statusMessage.value = "Renamed profile to '${newName.trim()}'."
+                }
+                .onFailure { _statusMessage.value = "Rename failed: ${it.message}" }
+        }
+    }
+
+    fun deletePersonalProfile(entity: HandwritingProfileEntity) {
+        viewModelScope.launch {
+            runCatching { repository.deleteHandwritingProfile(entity) }
+                .onSuccess {
+                    if (_activeProfileEntity.value?.id == entity.id) {
+                        _activeProfileEntity.value = null
+                        _activeProfileData.value = null
+                    }
+                    _statusMessage.value = "Deleted profile '${entity.name}'."
+                }
+                .onFailure { _statusMessage.value = "Delete profile failed: ${it.message}" }
+        }
+    }
+
+    fun selectPersonalProfile(entity: HandwritingProfileEntity?) {
+        _activeProfileEntity.value = entity
+        if (entity == null) {
+            _activeProfileData.value = null
+            _statusMessage.value = "Switched to default parametric handwriting."
+            scheduleDebouncedGeneration(100L)
+            return
+        }
+        viewModelScope.launch {
+            val parsed = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = File(entity.profileJsonPath).readText(Charsets.UTF_8)
+                    PersonalHandwritingProfile.fromJsonString(text)
+                }.getOrElse { PersonalHandwritingProfile(name = entity.name) }
+            }
+            _activeProfileData.value = parsed
+            _pageConfig.value = _pageConfig.value.copy(
+                slantDeg = parsed.features.slantDeg,
+                charSpacingFactor = parsed.features.charSpacingFactor,
+                wordSpacingFactor = parsed.features.wordSpacingFactor,
+                baselineVariationMm = parsed.features.baselineVariationMm,
+                strokeVariationMm = parsed.features.strokeVariationMm,
+                humanization = parsed.features.humanization,
+            )
+            _statusMessage.value = "Active profile: '${entity.name}' (${parsed.templateCount} custom glyph(s))."
+            scheduleDebouncedGeneration(100L)
+        }
+    }
+
+    fun saveCapturedGlyphSample(ch: Char, rawStrokes: List<List<Point2D>>) {
+        val entity = _activeProfileEntity.value ?: run {
+            _statusMessage.value = "Select or create a personal profile first."
+            return
+        }
+        val tpl = PersonalHandwritingProfile.normalizeCapturedStrokes(rawStrokes) ?: run {
+            _statusMessage.value = "Draw at least one clear stroke before saving."
+            return
+        }
+        val current = _activeProfileData.value ?: PersonalHandwritingProfile(name = entity.name)
+        val updated = current.copy(customGlyphs = current.customGlyphs + (ch to tpl))
+        _activeProfileData.value = updated
+        viewModelScope.launch {
+            runCatching {
+                repository.updateHandwritingProfileData(
+                    profile = entity,
+                    profileJson = updated.toJsonString(),
+                    templateCount = updated.templateCount,
+                    featuresJson = updated.featuresJson(),
+                )
+            }.onSuccess {
+                _statusMessage.value = "Saved personal sample for '$ch' (${updated.templateCount} custom glyphs)."
+            }.onFailure {
+                _statusMessage.value = "Save sample failed: ${it.message}"
+            }
+        }
+    }
+
+    fun importDesktopProfileJson(jsonText: String) {
+        viewModelScope.launch {
+            runCatching {
+                val parsed = PersonalHandwritingProfile.fromJsonString(jsonText)
+                val uniqueName = "${parsed.name}_${System.currentTimeMillis() % 10000}"
+                repository.createHandwritingProfile(
+                    name = uniqueName,
+                    description = "Imported compatible profile JSON",
+                    initialJson = parsed.copy(name = uniqueName).toJsonString(),
+                    templateCount = parsed.templateCount,
+                )
+                parsed
+            }.onSuccess { parsed ->
+                _statusMessage.value = "Imported profile '${parsed.name}' (${parsed.templateCount} glyph overrides)."
+            }.onFailure {
+                _statusMessage.value = "Profile import failed: ${it.message}"
+            }
+        }
+    }
+
+    // --- Text Editor & Search ---
     fun updateEditorText(newText: String, scheduleSave: Boolean = true) {
         _editorText.value = newText
         _textRevision.value += 1
@@ -138,7 +295,7 @@ class MainViewModel(
     fun importPlainText(filename: String, content: String) {
         updateEditorText(content)
         _statusMessage.value = "Imported '$filename' (${content.length} chars)."
-        generateHandwritingNow()
+        generateHandwritingNow(forceOverwriteManualEdits = true)
     }
 
     fun updateSearchQuery(query: String) {
@@ -162,6 +319,7 @@ class MainViewModel(
         _activeSearchIndex.value = if (matches.isEmpty()) -1 else 0
     }
 
+    // --- Page Config & Handwriting Settings ---
     fun selectPreset(preset: PaperPreset) {
         _pageConfig.value = _pageConfig.value.copy(
             preset = preset,
@@ -175,48 +333,185 @@ class MainViewModel(
 
     fun updatePageConfig(transform: (PageConfig) -> PageConfig, debounce: Boolean = true) {
         _pageConfig.value = transform(_pageConfig.value)
-        if (debounce) {
-            scheduleDebouncedGeneration()
-        } else {
-            generateHandwritingNow()
-        }
+        if (debounce) scheduleDebouncedGeneration() else generateHandwritingNow(forceOverwriteManualEdits = true)
     }
 
+    // --- Interactive Handwriting Editing ---
     fun selectPageIndex(index: Int) {
         val total = _generatedPages.value.size
         if (total > 0) {
             _selectedPageIndex.value = index.coerceIn(0, total - 1)
-            _selectedWordId.value = null
+            clearSelection()
         }
     }
 
-    fun selectWordId(wordId: String?) {
-        _selectedWordId.value = wordId
+    fun toggleWordSelection(wordId: String, multi: Boolean) {
+        _selectedLineIds.value = emptySet()
+        _selectedWordIds.value = if (multi) {
+            val cur = _selectedWordIds.value
+            if (wordId in cur) cur - wordId else cur + wordId
+        } else {
+            setOf(wordId)
+        }
     }
 
-    /**
-     * Single-flight, debounced, latest-request-wins async handwriting generation.
-     */
+    fun toggleLineSelection(lineId: String, multi: Boolean) {
+        _selectedWordIds.value = emptySet()
+        _selectedLineIds.value = if (multi) {
+            val cur = _selectedLineIds.value
+            if (lineId in cur) cur - lineId else cur + lineId
+        } else {
+            setOf(lineId)
+        }
+    }
+
+    fun clearSelection() {
+        _selectedWordIds.value = emptySet()
+        _selectedLineIds.value = emptySet()
+    }
+
+    private fun pushGeometryUndo() {
+        geometryUndoStack.addLast(_generatedPages.value)
+        if (geometryUndoStack.size > 30) geometryUndoStack.removeFirst()
+        geometryRedoStack.clear()
+        updateUndoRedoFlags()
+    }
+
+    private fun updateUndoRedoFlags() {
+        _canUndoGeometry.value = geometryUndoStack.isNotEmpty()
+        _canRedoGeometry.value = geometryRedoStack.isNotEmpty()
+    }
+
+    fun beginDragSnapshot() {
+        if (_selectedWordIds.value.isNotEmpty() || _selectedLineIds.value.isNotEmpty()) {
+            pushGeometryUndo()
+        }
+    }
+
+    fun dragSelectedBy(dxMm: Double, dyMm: Double) {
+        val idx = _selectedPageIndex.value
+        val pages = _generatedPages.value
+        if (idx !in pages.indices) return
+        val updatedPage = DocumentEditorOps.translateSelected(
+            page = pages[idx],
+            selectedWordIds = _selectedWordIds.value,
+            selectedLineIds = _selectedLineIds.value,
+            dxMm = dxMm,
+            dyMm = dyMm,
+        )
+        _generatedPages.value = pages.toMutableList().apply { set(idx, updatedPage) }
+        _hasManualEdits.value = true
+    }
+
+    fun deleteSelected() {
+        val idx = _selectedPageIndex.value
+        val pages = _generatedPages.value
+        if (idx !in pages.indices) return
+        if (_selectedWordIds.value.isEmpty() && _selectedLineIds.value.isEmpty()) return
+        pushGeometryUndo()
+        val updatedPage = DocumentEditorOps.deleteSelected(
+            pages[idx],
+            _selectedWordIds.value,
+            _selectedLineIds.value,
+        )
+        _generatedPages.value = pages.toMutableList().apply { set(idx, updatedPage) }
+        clearSelection()
+        _hasManualEdits.value = true
+        _statusMessage.value = "Deleted selected handwriting elements."
+    }
+
+    fun moveSelectedToPage(delta: Int) {
+        val from = _selectedPageIndex.value
+        val to = from + delta
+        val pages = _generatedPages.value
+        if (from !in pages.indices || to !in pages.indices) return
+        if (_selectedWordIds.value.isEmpty() && _selectedLineIds.value.isEmpty()) return
+        pushGeometryUndo()
+        _generatedPages.value = DocumentEditorOps.moveSelectedToPage(
+            pages, from, to, _selectedWordIds.value, _selectedLineIds.value,
+        )
+        _selectedPageIndex.value = to
+        _hasManualEdits.value = true
+        _statusMessage.value = "Moved selected content to page ${to + 1}."
+    }
+
+    fun compactCurrentPageEmptySpace() {
+        val idx = _selectedPageIndex.value
+        val pages = _generatedPages.value
+        if (idx !in pages.indices) return
+        pushGeometryUndo()
+        val compacted = DocumentEditorOps.compactVerticalEmptySpace(
+            page = pages[idx],
+            topMarginMm = _pageConfig.value.marginTopMm,
+        )
+        _generatedPages.value = pages.toMutableList().apply { set(idx, compacted) }
+        _hasManualEdits.value = true
+        _statusMessage.value = "Compacted vertical empty space on page ${idx + 1}."
+    }
+
+    fun undoGeometry() {
+        if (geometryUndoStack.isEmpty()) return
+        geometryRedoStack.addLast(_generatedPages.value)
+        _generatedPages.value = geometryUndoStack.removeLast()
+        updateUndoRedoFlags()
+    }
+
+    fun redoGeometry() {
+        if (geometryRedoStack.isEmpty()) return
+        geometryUndoStack.addLast(_generatedPages.value)
+        _generatedPages.value = geometryRedoStack.removeLast()
+        updateUndoRedoFlags()
+    }
+
+    // --- Export Snapshot ---
+    fun buildExportDocument(): FinalHandwrittenDocument {
+        val pages = _generatedPages.value
+        val title = _activeProject.value?.name ?: "HandWrite_Document"
+        val words = _editorText.value.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        return FinalHandwrittenDocument(
+            title = title,
+            textRevision = _textRevision.value.toInt(),
+            pages = pages,
+            omitSecondaryStrokes = _pageConfig.value.omitSecondaryStrokes,
+            wordCount = words,
+        )
+    }
+
+    // --- Single-flight, latest-request-wins async generation ---
     fun scheduleDebouncedGeneration(delayMs: Long = 300L) {
+        if (_hasManualEdits.value) return // protect manual edits from silent overwrite
         val reqId = requestCounter.incrementAndGet()
+        val expectedTextRev = _textRevision.value
+        val expectedProfileId = _activeProfileEntity.value?.id
+        val expectedProjectId = _activeProject.value?.id
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
             delay(delayMs)
-            runGeneration(reqId)
+            runGeneration(reqId, expectedTextRev, expectedProfileId, expectedProjectId)
         }
     }
 
-    fun generateHandwritingNow() {
+    fun generateHandwritingNow(forceOverwriteManualEdits: Boolean = false) {
+        if (forceOverwriteManualEdits) _hasManualEdits.value = false
         val reqId = requestCounter.incrementAndGet()
+        val expectedTextRev = _textRevision.value
+        val expectedProfileId = _activeProfileEntity.value?.id
+        val expectedProjectId = _activeProject.value?.id
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
-            runGeneration(reqId)
+            runGeneration(reqId, expectedTextRev, expectedProfileId, expectedProjectId)
         }
     }
 
-    private suspend fun runGeneration(reqId: Long) {
+    private suspend fun runGeneration(
+        reqId: Long,
+        expectedTextRev: Long,
+        expectedProfileId: Long?,
+        expectedProjectId: Long?,
+    ) {
         _isGenerating.value = true
         val cfg = _pageConfig.value
+        val customGlyphs = _activeProfileData.value?.customGlyphs ?: emptyMap()
         val req = SynthesisRequest(
             text = _editorText.value,
             pageWidthMm = cfg.effectiveWidthMm(),
@@ -226,18 +521,39 @@ class MainViewModel(
             marginTopMm = cfg.marginTopMm,
             marginBottomMm = cfg.marginBottomMm,
             writingSizeMm = cfg.scaledWritingSizeMm(),
+            lineSpacingMm = cfg.effectiveLineSpacingMm(),
+            charSpacingFactor = cfg.charSpacingFactor,
+            wordSpacingFactor = cfg.wordSpacingFactor,
+            slantDeg = cfg.slantDeg,
+            baselineVariationMm = cfg.baselineVariationMm,
+            strokeVariationMm = cfg.strokeVariationMm,
+            humanization = cfg.humanization,
             omitSecondaryStrokes = cfg.omitSecondaryStrokes,
+            continuousWordPaths = cfg.continuousWordPaths,
+            customGlyphs = customGlyphs,
         )
         val result = engine.synthesize(req)
-        if (reqId != requestCounter.get()) return // stale result rejected
+        if (reqId != requestCounter.get() ||
+            expectedTextRev != _textRevision.value ||
+            expectedProfileId != _activeProfileEntity.value?.id ||
+            expectedProjectId != _activeProject.value?.id
+        ) {
+            return // stale result rejected
+        }
         result
             .onSuccess { pages ->
                 _generatedPages.value = pages
+                _hasManualEdits.value = false
+                geometryUndoStack.clear()
+                geometryRedoStack.clear()
+                updateUndoRedoFlags()
+                clearSelection()
                 if (_selectedPageIndex.value >= pages.size) {
                     _selectedPageIndex.value = (pages.size - 1).coerceAtLeast(0)
                 }
                 val totalStrokes = pages.sumOf { it.strokes.size }
-                _statusMessage.value = "Generated ${pages.size} page(s), $totalStrokes stroke(s) offline."
+                val profLabel = _activeProfileEntity.value?.name ?: "Default Parametric"
+                _statusMessage.value = "Generated ${pages.size} page(s), $totalStrokes stroke(s) [$profLabel]."
             }
             .onFailure { err ->
                 _statusMessage.value = "Generation failed: ${err.message}"

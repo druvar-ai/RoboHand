@@ -12,6 +12,7 @@ data class VectorStroke(
     val isPenDown: Boolean = true,
     val isDiagram: Boolean = false,
     val wordId: String? = null,
+    val lineId: String? = null,
 )
 
 object CoordinateTransforms {

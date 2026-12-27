@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.handwritestudio.app.domain.import.DocumentImporter
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -36,7 +37,9 @@ fun DocumentImportScreen(
     onImportedOpenEditor: () -> Unit,
 ) {
     val context = LocalContext.current
-    var importStatus by remember { mutableStateOf("Select a local plain-text (.txt) file via Android Storage Access Framework.") }
+    var importStatus by remember {
+        mutableStateOf("Select a local TXT, DOCX, or text-based PDF file via Android Storage Access Framework (max 15 MB).")
+    }
 
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -47,19 +50,27 @@ fun DocumentImportScreen(
         }
         runCatching {
             val resolver = context.contentResolver
-            var displayName = "imported.txt"
+            var displayName = "imported"
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) displayName = c.getString(0) ?: displayName
             }
-            val text = resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: error("Unable to open document stream.")
+            val bytes = resolver.openInputStream(uri)?.use { stream ->
+                DocumentImporter.readBoundedBytes(stream)
+            } ?: error("Unable to open document stream.")
+
+            val lower = displayName.lowercase()
+            val text = when {
+                lower.endsWith(".docx") -> DocumentImporter.extractDocxText(bytes)
+                lower.endsWith(".pdf") -> DocumentImporter.extractPdfText(bytes)
+                else -> DocumentImporter.extractPlainText(bytes)
+            }
             viewModel.importPlainText(displayName, text)
             displayName to text.length
         }.onSuccess { (name, len) ->
             importStatus = "Imported '$name' ($len chars) offline."
             onImportedOpenEditor()
         }.onFailure { err ->
-            importStatus = "Import failed: ${err.message}"
+            importStatus = "Import blocked: ${err.message}"
         }
     }
 
@@ -77,17 +88,25 @@ fun DocumentImportScreen(
         ) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Plain-Text Import (.txt)", style = MaterialTheme.typography.titleMedium)
+                    Text("Import TXT, DOCX, or Text-Based PDF", style = MaterialTheme.typography.titleMedium)
                     Text(
                         importStatus,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Button(
-                        onClick = { launcher.launch(arrayOf("text/plain")) },
+                        onClick = {
+                            launcher.launch(
+                                arrayOf(
+                                    "text/plain",
+                                    "application/pdf",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                )
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Choose .txt Document")
+                        Text("Choose Document")
                     }
                 }
             }
@@ -96,7 +115,7 @@ fun DocumentImportScreen(
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Scanned Handwritten PDF OCR", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "On-device handwritten PDF OCR is planned for a later phase. Use plain-text documents in Phase 2 — no fake or cloud OCR is performed.",
+                        "On-device handwritten PDF OCR (TrOCR/PyTorch) is not supported offline on Android in this build. Image-only PDFs are explicitly rejected instead of silently importing empty text.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

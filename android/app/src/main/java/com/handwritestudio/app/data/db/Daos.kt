@@ -40,8 +40,17 @@ interface HandwritingProfileDao {
     @Query("SELECT * FROM handwriting_profiles ORDER BY name ASC")
     fun observeAll(): Flow<List<HandwritingProfileEntity>>
 
+    @Query("SELECT * FROM handwriting_profiles WHERE id = :id")
+    suspend fun getById(id: Long): HandwritingProfileEntity?
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(profile: HandwritingProfileEntity): Long
+
+    @Update
+    suspend fun update(profile: HandwritingProfileEntity)
+
+    @Delete
+    suspend fun delete(profile: HandwritingProfileEntity)
 }
 
 @Dao
