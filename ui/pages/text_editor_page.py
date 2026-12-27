@@ -389,11 +389,11 @@ class TextEditorPage(BasePage):
 
         self.text_edit.setExtraSelections(extras)
         if scroll_to_current and active_cursor is not None:
-            rect = self.text_edit.cursorRect(active_cursor)
-            vp_h = self.text_edit.viewport().height()
-            sb = self.text_edit.verticalScrollBar()
-            if rect.top() < 0 or rect.bottom() > vp_h:
-                sb.setValue(sb.value() + rect.top() - max(0, vp_h // 3))
+            # QPlainTextEdit's verticalScrollBar operates in block/line units, NOT pixels.
+            # Using setTextCursor + centerCursor avoids the pixel-vs-line unit mismatch that
+            # previously slammed the scrollbar to minimum()/maximum().
+            self.text_edit.setTextCursor(active_cursor)
+            self.text_edit.centerCursor()
 
     def find_next(self) -> None:
         """Advance to the next match (wrapping to the first after the last)."""

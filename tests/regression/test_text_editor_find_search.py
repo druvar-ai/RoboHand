@@ -168,3 +168,42 @@ def test_i_non_destructive_highlighting_and_undo_and_dirty(qtbot, container) -> 
     assert container.active_state.dirty is False
     assert page.text_edit.document().isUndoAvailable() == undo_avail_before
     assert len(page.text_edit.extraSelections()) == 0
+
+
+def test_j_long_document_navigation_centers_match_without_extreme_jump(qtbot, container) -> None:
+    """Test J: Navigating to matches in a 200-line doc moves scrollbar smoothly to the match (not min/max)."""
+    lines = [f"Line {i:03d}: ordinary filler text for scrolling check" for i in range(200)]
+    lines[100] = "Line 100: NEEDLE_MID marker here"
+    lines[150] = "Line 150: NEEDLE_MID second marker"
+    lines[195] = "Line 195: NEEDLE_MID near bottom"
+    page = _make_page(qtbot, container, "\n".join(lines))
+    page.resize(900, 420)
+    qtbot.waitExposed(page)
+
+    page.open_search()
+    page.search_input.setText("NEEDLE_MID")
+    sb = page.text_edit.verticalScrollBar()
+    assert sb.maximum() > 20, "Document must be scrollable for this regression test"
+
+    # Match 1 is at line 100 (middle of doc) — MUST NOT slam to 0 or maximum()
+    assert page.search_count_label.text() == "1 of 3"
+    assert page.text_edit.textCursor().selectedText() == "NEEDLE_MID"
+    val_1 = sb.value()
+    assert sb.minimum() < val_1 < sb.maximum(), f"Match 1 slammed scrollbar: val={val_1}, range=[{sb.minimum()}, {sb.maximum()}]"
+    rect_1 = page.text_edit.cursorRect(page.text_edit.textCursor())
+    assert 0 <= rect_1.top() <= page.text_edit.viewport().height()
+
+    # Enter advances to Match 2 (line 150) — scrollbar advances downward accurately
+    ret = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    assert page.eventFilter(page.search_input, ret) is True
+    assert page.search_count_label.text() == "2 of 3"
+    val_2 = sb.value()
+    assert val_1 < val_2 <= sb.maximum()
+    rect_2 = page.text_edit.cursorRect(page.text_edit.textCursor())
+    assert 0 <= rect_2.top() <= page.text_edit.viewport().height()
+
+    # Shift+Enter navigates back to Match 1 (line 100)
+    sret = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert page.eventFilter(page.search_input, sret) is True
+    assert page.search_count_label.text() == "1 of 3"
+    assert sb.value() == val_1
