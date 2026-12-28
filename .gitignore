@@ -25,6 +25,7 @@ coverage.xml
 # Packaging & PyInstaller executable outputs
 build/
 dist/
+*.exe
 *.egg-info/
 .eggs/
 *.spec.bak
@@ -36,20 +37,36 @@ logs/
 database/*.db
 database/*.db-wal
 database/*.db-shm
+database/*.db-journal
 database/*.sqlite
 database/*.sqlite3
+autosave/
+recovery/
 
-# User workspaces, projects, handwriting uploads & generated G-code
+# User workspaces, projects, handwriting uploads, backups & generated G-code
 projects/
 profiles/handwriting/
 *.gcode
+*.zip
+*.hwsg
 
-# Large ML model checkpoint binaries (keep README.md tracked)
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+credentials.json
+
+# Large ML model checkpoint binaries & downloaded datasets (keep README.md tracked)
 ml/checkpoints/*.pt
 ml/checkpoints/*.pth
 ml/checkpoints/*.onnx
 ml/checkpoints/*.safetensors
 ml/checkpoints/*.bin
+datasets/
+research/brush/data/
 
 # OS & IDE metadata
 .vscode/
