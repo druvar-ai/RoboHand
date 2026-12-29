@@ -1,8 +1,11 @@
 package com.handwritestudio.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -80,6 +83,20 @@ fun HandwritingProfilesScreen(
     var guidedMode by remember { mutableStateOf(true) }
     var removeRuledLines by remember { mutableStateOf(true) }
     var referenceText by remember { mutableStateOf(GuidedSampleSheets.UPPERCASE_LINE) }
+    var showSampleCamera by remember { mutableStateOf(false) }
+    var sampleShotCount by remember { mutableStateOf(0) }
+    var hasCameraPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val camPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPerm = granted
+        if (granted) showSampleCamera = true
+    }
 
     val capturedStrokes = remember { mutableStateListOf<List<Point2D>>() }
     var currentStroke by remember { mutableStateOf<List<Point2D>>(emptyList()) }
@@ -95,19 +112,20 @@ fun HandwritingProfilesScreen(
     }
 
     val samplePhotoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val tmp = File(context.cacheDir, "hw_sample_${System.currentTimeMillis()}.img")
-            context.contentResolver.openInputStream(uri)?.use { inp ->
-                FileOutputStream(tmp).use { out -> inp.copyTo(out) }
-            } ?: error("Could not open sample photo.")
-            viewModel.extractSamplesFromPhotoFile(
-                sampleFile = tmp,
-                referenceText = referenceText.ifBlank { null },
-                removeRuledLines = removeRuledLines,
-            )
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
+    ) { uris ->
+        for (uri in uris) {
+            runCatching {
+                val tmp = File(context.cacheDir, "hw_sample_${System.currentTimeMillis()}_${uri.hashCode()}.img")
+                context.contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(tmp).use { out -> inp.copyTo(out) }
+                } ?: error("Could not open sample photo.")
+                viewModel.extractSamplesFromPhotoFile(
+                    sampleFile = tmp,
+                    referenceText = referenceText.ifBlank { null },
+                    removeRuledLines = removeRuledLines,
+                )
+            }
         }
     }
 
@@ -120,6 +138,39 @@ fun HandwritingProfilesScreen(
                 GuidedSampleSheets.exportPrintableSheetPdf(out)
             }
         }
+    }
+
+    if (showSampleCamera) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Capture Handwriting Sample ($sampleShotCount)") },
+                    navigationIcon = { TextButton(onClick = { showSampleCamera = false }) { Text("Done") } },
+                )
+            },
+        ) { inner ->
+            Column(Modifier.fillMaxSize().padding(inner)) {
+                CameraCaptureView(
+                    pageCount = sampleShotCount,
+                    hasPermission = hasCameraPerm,
+                    onRequestPermission = { camPermLauncher.launch(Manifest.permission.CAMERA) },
+                    onCaptured = { file ->
+                        sampleShotCount += 1
+                        viewModel.extractSamplesFromPhotoFile(
+                            sampleFile = file,
+                            referenceText = referenceText.ifBlank { null },
+                            removeRuledLines = removeRuledLines,
+                        )
+                    },
+                    onOpenGallery = {
+                        showSampleCamera = false
+                        samplePhotoLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onReview = { showSampleCamera = false },
+                )
+            }
+        }
+        return
     }
 
     Scaffold(
@@ -255,6 +306,17 @@ fun HandwritingProfilesScreen(
                         Button(
                             enabled = activeProfile != null && !isExtracting,
                             onClick = {
+                                if (hasCameraPerm) showSampleCamera = true
+                                else camPermLauncher.launch(Manifest.permission.CAMERA)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Capture Handwriting Sample")
+                        }
+
+                        OutlinedButton(
+                            enabled = activeProfile != null && !isExtracting,
+                            onClick = {
                                 samplePhotoLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
@@ -268,6 +330,13 @@ fun HandwritingProfilesScreen(
                             } else {
                                 Text("Import Handwriting Sample Photo")
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = { importJsonLauncher.launch(arrayOf("application/json", "*/*")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Import Desktop Profile")
                         }
 
                         pendingExtraction?.let { ext ->

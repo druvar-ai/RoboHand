@@ -398,7 +398,7 @@ fun ScannerScreen(
 }
 
 @Composable
-private fun CameraCaptureView(
+internal fun CameraCaptureView(
     pageCount: Int,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,

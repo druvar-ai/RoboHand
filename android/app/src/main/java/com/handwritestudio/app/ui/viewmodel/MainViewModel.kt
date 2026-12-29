@@ -346,8 +346,19 @@ class MainViewModel(
                     }
                 }
             }.onSuccess { result ->
-                _pendingSampleExtraction.value = result
-                _statusMessage.value = "Extracted ${result.characters.size} character(s) across ${result.lineCount} line(s) (ruled lines removed: ${result.ruledLinesRemoved}). Review labels then tap Build Handwriting Profile."
+                val existing = _pendingSampleExtraction.value
+                val merged = if (existing == null) {
+                    result
+                } else {
+                    SampleExtractionResult(
+                        lineCount = existing.lineCount + result.lineCount,
+                        characters = existing.characters + result.characters,
+                        styleFeatures = result.styleFeatures,
+                        ruledLinesRemoved = existing.ruledLinesRemoved + result.ruledLinesRemoved,
+                    )
+                }
+                _pendingSampleExtraction.value = merged
+                _statusMessage.value = "Added ${result.characters.size} char(s) (total pending: ${merged.characters.size} across ${merged.lineCount} line(s)). Review labels then tap Build Handwriting Profile."
             }.onFailure { err ->
                 _statusMessage.value = "Sample extraction failed: ${err.message}"
             }
