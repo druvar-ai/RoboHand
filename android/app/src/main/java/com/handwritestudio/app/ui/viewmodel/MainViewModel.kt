@@ -18,8 +18,12 @@ import com.handwritestudio.app.domain.export.FinalHandwrittenDocument
 import com.handwritestudio.app.domain.gcode.Point2D
 import com.handwritestudio.app.domain.model.PageConfig
 import com.handwritestudio.app.domain.model.PaperPreset
+import com.handwritestudio.app.domain.profile.ExtractedCharacterSample
+import com.handwritestudio.app.domain.profile.HandwritingSampleExtractor
 import com.handwritestudio.app.domain.profile.PersonalHandwritingProfile
 import com.handwritestudio.app.domain.profile.PersonalStyleFeatures
+import com.handwritestudio.app.domain.profile.SampleExtractionResult
+import com.handwritestudio.app.domain.scanner.ImageProcessor
 import com.handwritestudio.app.domain.storage.GeometryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +65,12 @@ class MainViewModel(
 
     private val _activeProfileData = MutableStateFlow<PersonalHandwritingProfile?>(null)
     val activeProfileData: StateFlow<PersonalHandwritingProfile?> = _activeProfileData.asStateFlow()
+
+    private val _pendingSampleExtraction = MutableStateFlow<SampleExtractionResult?>(null)
+    val pendingSampleExtraction: StateFlow<SampleExtractionResult?> = _pendingSampleExtraction.asStateFlow()
+
+    private val _isExtractingSamples = MutableStateFlow(false)
+    val isExtractingSamples: StateFlow<Boolean> = _isExtractingSamples.asStateFlow()
 
     private val _editorText = MutableStateFlow("Hello, my name is significance lowercase.")
     val editorText: StateFlow<String> = _editorText.asStateFlow()
@@ -293,6 +303,124 @@ class MainViewModel(
                 _statusMessage.value = "Imported profile '${parsed.name}' (${parsed.templateCount} glyph overrides)."
             }.onFailure {
                 _statusMessage.value = "Profile import failed: ${it.message}"
+            }
+        }
+    }
+
+    /**
+     * Extracts real centerline vector glyphs and personal style features from a sample
+     * photograph file using EXIF correction -> perspective crop -> adaptive blue/black ink
+     * segmentation -> ruled-line removal -> Zhang-Suen thinning -> stroke tracing -> RDP.
+     */
+    fun extractSamplesFromPhotoFile(
+        sampleFile: File,
+        referenceText: String?,
+        removeRuledLines: Boolean = true,
+    ) {
+        viewModelScope.launch {
+            _isExtractingSamples.value = true
+            runCatching {
+                withContext(Dispatchers.Default) {
+                    val base = ImageProcessor.decodeSampledWithExif(sampleFile, maxDim = 1400)
+                    val (quad, found) = ImageProcessor.detectDocumentBoundsFromBitmap(base)
+                    val cropped = if (found) ImageProcessor.applyPerspectiveCrop(base, quad) else base
+                    if (cropped !== base) base.recycle()
+                    try {
+                        val w = cropped.width
+                        val h = cropped.height
+                        val argb = IntArray(w * h)
+                        cropped.getPixels(argb, 0, w, 0, 0, w, h)
+                        val (grid, removed) = HandwritingSampleExtractor.segmentInkFromArgb(
+                            argb = argb,
+                            width = w,
+                            height = h,
+                            removeRuledLines = removeRuledLines,
+                        )
+                        HandwritingSampleExtractor.extractFromBinaryGrid(
+                            grid = grid,
+                            guidedReferenceText = referenceText,
+                            ruledLinesRemoved = removed,
+                        )
+                    } finally {
+                        cropped.recycle()
+                    }
+                }
+            }.onSuccess { result ->
+                _pendingSampleExtraction.value = result
+                _statusMessage.value = "Extracted ${result.characters.size} character(s) across ${result.lineCount} line(s) (ruled lines removed: ${result.ruledLinesRemoved}). Review labels then tap Build Handwriting Profile."
+            }.onFailure { err ->
+                _statusMessage.value = "Sample extraction failed: ${err.message}"
+            }
+            _isExtractingSamples.value = false
+        }
+    }
+
+    fun updateExtractedSampleLabel(index: Int, newLabel: Char?) {
+        val cur = _pendingSampleExtraction.value ?: return
+        if (index !in cur.characters.indices) return
+        val updated = cur.characters.toMutableList()
+        updated[index] = updated[index].copy(label = newLabel)
+        _pendingSampleExtraction.value = cur.copy(characters = updated)
+    }
+
+    fun toggleExtractedSampleAccepted(index: Int) {
+        val cur = _pendingSampleExtraction.value ?: return
+        if (index !in cur.characters.indices) return
+        val updated = cur.characters.toMutableList()
+        updated[index] = updated[index].copy(accepted = !updated[index].accepted)
+        _pendingSampleExtraction.value = cur.copy(characters = updated)
+    }
+
+    fun clearPendingSamples() {
+        _pendingSampleExtraction.value = null
+    }
+
+    /**
+     * Merges accepted extracted centerline glyphs + measured personal style features into
+     * the currently active personal handwriting profile and persists atomically.
+     */
+    fun buildProfileFromPendingSamples() {
+        val entity = _activeProfileEntity.value ?: run {
+            _statusMessage.value = "Select or create a personal profile first."
+            return
+        }
+        val extraction = _pendingSampleExtraction.value ?: return
+        val acceptedLabeled = extraction.characters.filter { it.accepted && it.label != null }
+        if (acceptedLabeled.isEmpty()) {
+            _statusMessage.value = "Assign labels to at least one accepted character sample before building."
+            return
+        }
+        val current = _activeProfileData.value ?: PersonalHandwritingProfile(name = entity.name)
+        val mergedGlyphs = LinkedHashMap(current.customGlyphs)
+        for (sample in acceptedLabeled) {
+            mergedGlyphs[sample.label!!] = sample.template
+        }
+        val updated = current.copy(
+            features = extraction.styleFeatures,
+            customGlyphs = mergedGlyphs,
+        )
+        _activeProfileData.value = updated
+        _pageConfig.value = _pageConfig.value.copy(
+            slantDeg = updated.features.slantDeg,
+            charSpacingFactor = updated.features.charSpacingFactor,
+            wordSpacingFactor = updated.features.wordSpacingFactor,
+            baselineVariationMm = updated.features.baselineVariationMm,
+            strokeVariationMm = updated.features.strokeVariationMm,
+            humanization = updated.features.humanization,
+        )
+        viewModelScope.launch {
+            runCatching {
+                repository.updateHandwritingProfileData(
+                    profile = entity,
+                    profileJson = updated.toJsonString(),
+                    templateCount = updated.templateCount,
+                    featuresJson = updated.featuresJson(),
+                )
+            }.onSuccess {
+                _pendingSampleExtraction.value = null
+                _statusMessage.value = "Built '${entity.name}' with ${updated.templateCount} personal glyph(s) (slant ${String.format("%.1f", updated.features.slantDeg)}°). Missing chars use parametric fallback."
+            }.onFailure { err ->
+                _statusMessage.value = "Build profile failed: ${err.message}"
             }
         }
     }

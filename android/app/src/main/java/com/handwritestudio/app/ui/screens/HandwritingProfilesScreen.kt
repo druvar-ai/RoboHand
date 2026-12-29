@@ -1,10 +1,12 @@
 package com.handwritestudio.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,16 +15,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -33,6 +43,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -43,7 +54,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.handwritestudio.app.domain.gcode.Point2D
+import com.handwritestudio.app.domain.profile.GuidedSampleSheets
 import com.handwritestudio.app.ui.viewmodel.MainViewModel
+import java.io.File
+import java.io.FileOutputStream
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,12 +68,18 @@ fun HandwritingProfilesScreen(
     val context = LocalContext.current
     val profiles by viewModel.handwritingProfiles.collectAsState()
     val activeProfile by viewModel.activeProfileEntity.collectAsState()
+    val activeProfileData by viewModel.activeProfileData.collectAsState()
     val status by viewModel.statusMessage.collectAsState()
+    val pendingExtraction by viewModel.pendingSampleExtraction.collectAsState()
+    val isExtracting by viewModel.isExtractingSamples.collectAsState()
 
     var newProfileName by remember { mutableStateOf("") }
     var renameTargetId by remember { mutableStateOf<Long?>(null) }
     var renameText by remember { mutableStateOf("") }
     var sampleChar by remember { mutableStateOf("a") }
+    var guidedMode by remember { mutableStateOf(true) }
+    var removeRuledLines by remember { mutableStateOf(true) }
+    var referenceText by remember { mutableStateOf(GuidedSampleSheets.UPPERCASE_LINE) }
 
     val capturedStrokes = remember { mutableStateListOf<List<Point2D>>() }
     var currentStroke by remember { mutableStateOf<List<Point2D>>(emptyList()) }
@@ -71,8 +91,34 @@ fun HandwritingProfilesScreen(
         runCatching {
             context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                 ?: error("Could not read profile JSON.")
-        }.onSuccess { json ->
-            viewModel.importDesktopProfileJson(json)
+        }.onSuccess { json -> viewModel.importDesktopProfileJson(json) }
+    }
+
+    val samplePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val tmp = File(context.cacheDir, "hw_sample_${System.currentTimeMillis()}.img")
+            context.contentResolver.openInputStream(uri)?.use { inp ->
+                FileOutputStream(tmp).use { out -> inp.copyTo(out) }
+            } ?: error("Could not open sample photo.")
+            viewModel.extractSamplesFromPhotoFile(
+                sampleFile = tmp,
+                referenceText = referenceText.ifBlank { null },
+                removeRuledLines = removeRuledLines,
+            )
+        }
+    }
+
+    val sheetPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                GuidedSampleSheets.exportPrintableSheetPdf(out)
+            }
         }
     }
 
@@ -94,11 +140,7 @@ fun HandwritingProfilesScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text(
-                    status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(4.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -137,12 +179,11 @@ fun HandwritingProfilesScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(if (isActive) "${prof.name} (Active)" else prof.name, style = MaterialTheme.typography.titleMedium)
+                        val learnedChars = if (isActive) activeProfileData?.customGlyphs?.keys?.sorted()?.joinToString("") ?: "" else ""
                         Text(
-                            if (isActive) "${prof.name} (Active)" else prof.name,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            "Custom glyphs: ${prof.templateCount}  |  Local JSON stored on-device",
+                            "Sample-derived glyphs: ${prof.templateCount}" +
+                                (if (learnedChars.isNotEmpty()) "  [$learnedChars]" else "  |  Fallback parametric used for missing chars"),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -167,10 +208,7 @@ fun HandwritingProfilesScreen(
                             Button(onClick = { viewModel.selectPersonalProfile(prof) }) {
                                 Text(if (isActive) "Selected" else "Use")
                             }
-                            OutlinedButton(onClick = {
-                                renameTargetId = prof.id
-                                renameText = prof.name
-                            }) { Text("Rename") }
+                            OutlinedButton(onClick = { renameTargetId = prof.id; renameText = prof.name }) { Text("Rename") }
                             TextButton(onClick = { viewModel.deletePersonalProfile(prof) }) {
                                 Text("Delete", color = MaterialTheme.colorScheme.error)
                             }
@@ -179,10 +217,116 @@ fun HandwritingProfilesScreen(
                 }
             }
 
+            // Photograph-Based Personal Handwriting Sample Capture & Learning
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Touchscreen Character Capture", style = MaterialTheme.typography.titleMedium)
+                        Text("Add Handwriting Samples (Photo → Centerline Vectors)", style = MaterialTheme.typography.titleMedium)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = guidedMode, onClick = {
+                                guidedMode = true
+                                referenceText = GuidedSampleSheets.UPPERCASE_LINE
+                            }, label = { Text("Guided Sample") })
+                            FilterChip(selected = !guidedMode, onClick = {
+                                guidedMode = false
+                                referenceText = ""
+                            }, label = { Text("Freeform Sample") })
+                            OutlinedButton(onClick = { sheetPdfLauncher.launch("robohand_sample_sheet.pdf") }) {
+                                Text("Printable Sheet PDF")
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = referenceText,
+                            onValueChange = { referenceText = it },
+                            label = { Text(if (guidedMode) "Guided reference characters (in order written)" else "Transcription (optional)") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Suppress horizontal notebook ruled lines", style = MaterialTheme.typography.bodySmall)
+                            Switch(checked = removeRuledLines, onCheckedChange = { removeRuledLines = it })
+                        }
+
+                        Button(
+                            enabled = activeProfile != null && !isExtracting,
+                            onClick = {
+                                samplePhotoLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isExtracting) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Extracting Centerlines...")
+                            } else {
+                                Text("Import Handwriting Sample Photo")
+                            }
+                        }
+
+                        pendingExtraction?.let { ext ->
+                            Text(
+                                "Extracted ${ext.characters.size} char(s), ${ext.lineCount} line(s) | Measured slant: ${String.format("%.1f", ext.styleFeatures.slantDeg)}° | Spacing: ${String.format("%.2f", ext.styleFeatures.charSpacingFactor)}x",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(ext.characters.take(60)) { i, sample ->
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier
+                                            .width(72.dp)
+                                            .background(if (sample.accepted) Color(0xFF1F2A38) else Color(0xFF2D1E1E))
+                                            .padding(6.dp),
+                                    ) {
+                                        Canvas(Modifier.size(48.dp).background(Color.White)) {
+                                            val strokeStyle = Stroke(width = 2.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                            for (st in sample.template.strokes) {
+                                                if (st.points.size < 2) continue
+                                                val p = Path().apply {
+                                                    moveTo((st.points[0].x * size.width * 0.7).toFloat(), ((st.points[0].y + 1.0) * size.height * 0.85).toFloat())
+                                                    for (k in 1 until st.points.size) {
+                                                        lineTo((st.points[k].x * size.width * 0.7).toFloat(), ((st.points[k].y + 1.0) * size.height * 0.85).toFloat())
+                                                    }
+                                                }
+                                                drawPath(p, Color(0xFF1A237E), style = strokeStyle)
+                                            }
+                                        }
+                                        OutlinedTextField(
+                                            value = sample.label?.toString() ?: "",
+                                            onValueChange = { viewModel.updateExtractedSampleLabel(i, it.firstOrNull()) },
+                                            singleLine = true,
+                                            modifier = Modifier.width(56.dp),
+                                        )
+                                        TextButton(onClick = { viewModel.toggleExtractedSampleAccepted(i) }) {
+                                            Text(if (sample.accepted) "Keep" else "Skip", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { viewModel.clearPendingSamples() }) { Text("Discard") }
+                                Button(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { viewModel.buildProfileFromPendingSamples() },
+                                ) { Text("Build Handwriting Profile") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Existing Touchscreen Character Capture (preserved)
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Draw Characters on Screen", style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (activeProfile == null) "Select or create a personal profile above to record your handwriting strokes."
                             else "Draw character '$sampleChar' below to save it into '${activeProfile?.name}'.",
@@ -203,10 +347,7 @@ fun HandwritingProfilesScreen(
                                 modifier = Modifier.padding(top = 8.dp),
                             ) { Text("Undo") }
                             OutlinedButton(
-                                onClick = {
-                                    capturedStrokes.clear()
-                                    currentStroke = emptyList()
-                                },
+                                onClick = { capturedStrokes.clear(); currentStroke = emptyList() },
                                 modifier = Modifier.padding(top = 8.dp),
                             ) { Text("Clear") }
                             Button(
@@ -238,9 +379,7 @@ fun HandwritingProfilesScreen(
                                             )
                                         },
                                         onDragEnd = {
-                                            if (currentStroke.size >= 2) {
-                                                capturedStrokes.add(currentStroke)
-                                            }
+                                            if (currentStroke.size >= 2) capturedStrokes.add(currentStroke)
                                             currentStroke = emptyList()
                                         },
                                     )
@@ -259,7 +398,7 @@ fun HandwritingProfilesScreen(
                         }
 
                         Text(
-                            "Note: On-device profiles store local vector glyph templates and style parameters (offline only). Desktop PyTorch neural/TrOCR models are not trained or executed directly on Android.",
+                            "Offline sample-derived vector learning: Zhang-Suen centerline skeletonization + RDP vector tracing + median style extraction. Not neural model training; missing characters use parametric fallback glyphs.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
